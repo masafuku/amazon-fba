@@ -84,7 +84,7 @@ def main() -> None:
         return
 
     try:
-        target = notify.send(messages, also_line=True)
+        target = notify.send(messages)  # LINEは send_line_daily.py が毎朝8:30に1通だけ送る(CEO 2026-12-01)
     except Exception as exc:
         print(f"[ERROR] 送信失敗: {exc}")
         raise SystemExit(1)

@@ -155,19 +155,29 @@ def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list,
     return lines
 
 
-def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int) -> tuple[list, list]:
-    """(行, 今回の要対応の一覧)。前回のまとめに無かったものに「新」。"""
+# 発注の検討を出さない商品(CEO 2026-12-01: ダークフォグは出荷が終わったらSKUごと削除する)。削除したらここも消す
+MUTED_REORDER_NAMES = ('ダークフォグ',)
+
+
+def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int, compact: bool = False) -> tuple[list, list]:
+    """(行, 今回の要対応の一覧)。前回のまとめに無かったものに「新」。
+    compact=True(LINE用)は、ASIN未紐付けを1行にまとめる。"""
     found = [short_alert(a) for a in sl.alerts()]
     previous = set(json.loads(sl._get_state(conn, ALERTS_STATE_KEY) or '[]'))
     reorder = [f"{display_name(r['name'])}: 残り{_remaining(r)}個（約{r['days_of_cover']:.0f}日分）→ 発注の検討"
                for r in pipeline if r['days_of_cover'] is not None and r['days_of_cover'] < sl.REORDER_COVER_DAYS
-               and not _on_order(r)]   # 発注済みの商品は出さない(CEO 2026-11-11)
+               and not _on_order(r)   # 発注済みの商品は出さない(CEO 2026-11-11)
+               and not any(m in (r['name'] or '') for m in MUTED_REORDER_NAMES)]
     # 納品前に高めにした価格(CEO 2026-11-11)は、販売できるようになったら手で戻す(CEO「手で戻す」)
     preorder = json.loads(sl._get_state(conn, PREORDER_STATE_KEY) or '{}')
     stock_by_asin = {r['asin']: r for r in pipeline}
     restore = [f"{display_name(stock_by_asin[a]['name'])}: 販売開始（{stock_by_asin[a]['fba_available']}個）→ 価格を通常に戻す"
                for a in sorted(set(preorder.values())) if a in stock_by_asin and stock_by_asin[a]['fba_available'] > 0]
     items = found + reorder + restore
+    if compact:
+        unlinked = [a for a in items if a.startswith('ASIN未紐付け')]
+        if unlinked:
+            items = [a for a in items if not a.startswith('ASIN未紐付け')] + [f'ASIN未紐付け {len(unlinked)}件（出品するか決める）']
     ordered = [a for a in items if a not in previous] + [a for a in items if a in previous]
     lines = [f"{n}. {'新 ' if a not in previous else ''}{a}" for n, a in enumerate(ordered, 1)]
     if price_count:
@@ -211,7 +221,7 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
 
 
 def build_report(since_iso: str | None, evening: bool = False, now: datetime | None = None,
-                 label: str | None = None) -> tuple[str | None, list]:
+                 label: str | None = None, line_mode: bool = False) -> tuple[str | None, list]:
     """(本文, 今回の要対応)。夜は、売上・動き・在庫の変化・新しい要対応が何も無ければ None(送らない)。
     label は見出しの時間帯(朝・昼・夜)。省略時は evening から決める。"""
     of.init_ops_tables()
@@ -223,10 +233,10 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     with sqlite3.connect(of.DB_PATH) as conn:
         sold = sales(conn, since_iso)
         changes = stock_change_lines(conn, since_iso, pipeline, sold)
-        prices, price_count = price_lines(conn, names) if not evening else ([], 0)
-        todo, alerts_now = todo_lines(conn, pipeline, price_count)
+        prices, price_count = price_lines(conn, names) if not (evening or line_mode) else ([], 0)
+        todo, alerts_now = todo_lines(conn, pipeline, price_count, compact=line_mode)
         previous = set(json.loads(sl._get_state(conn, ALERTS_STATE_KEY) or '[]'))
-    if evening and not (sold or moved or changes or set(alerts_now) - previous):
+    if evening and not line_mode and not (sold or moved or changes or set(alerts_now) - previous):
         return None, alerts_now
 
     heading = label or ('夜' if evening else '朝')
@@ -234,7 +244,8 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     lines += sales_lines(sold, names)
     lines += ['', '★やること'] + (todo or ['なし'])
     lines += ['', '在庫の変化'] + (changes or ['・なし'])
-    lines += ['', '新しい動き'] + ([f'・{m}' for m in moved] or ['・なし'])
+    if not line_mode:
+        lines += ['', '新しい動き'] + ([f'・{m}' for m in moved] or ['・なし'])
     if prices:
         lines += ['', '価格（ドライラン・価格は変えていません）'] + prices
     return '\n'.join(lines), alerts_now
