@@ -167,7 +167,7 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
         while day <= today:
             ds = day.isoformat()
             sold = [a for a in alloc_by_n[n] if a['date'] <= ds]
-            net = sum(a['net'] for a in sold)
+            net = sum(a['net'] for a in sold) + sum(r['reimb'] for r in rows if r.get('reimb') and (r.get('reimb_on') or '') <= ds)   # 紛失の補償金は受け取った日から
             est = False
             proj = net - total_cost[n]
             for r in rows:
@@ -254,7 +254,8 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
         left_now[(r['n'], r['asin'])] = left_now.get((r['n'], r['asin']), 0) + max(r['left'], 0)
     profit_now = {}
     for n in shipped_on:
-        profit_now[n] = sum(a['net'] for a in alloc_by_n[n]) - total_cost[n] - storage_cum[n]
+        profit_now[n] = (sum(a['net'] for a in alloc_by_n[n]) + sum(r.get('reimb') or 0 for r in item_rows if r['n'] == n)
+                         - total_cost[n] - storage_cum[n])
 
     for plan, plan_name in PLANS:
         prices = {a: plan_price(a, plan) for a in names}

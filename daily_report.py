@@ -214,7 +214,8 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
     conn.row_factory = None
     for c in changes:
         verdict = prv.review_change(conn, c, today)
-        if not verdict['verdict'].startswith('途中経過'):
+        # 判断保留(在庫が無くて測れない等)は毎日同じ行が並ぶだけなので出さない(CEO 2026-12-03)。
+        if not verdict['verdict'].startswith(('途中経過', '判断保留')):
             lines.append(f"・振り返り {display_name(names.get(c['asin']) or c['sku'])}"
                          f"（{c['changed_on'][5:]} {_money(c['old_min'])}→{_money(c['new_min'])}）: {verdict['verdict']}")
     return lines, len(proposals)
