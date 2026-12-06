@@ -43,6 +43,8 @@ from sp_api.config import settings
 JST = timezone(timedelta(hours=9))
 USD_JPY = 150.0
 DUTY_RATE = 0.125
+# 仕入れ原価は消費税込(×1.1)で数える(CEO 2026-12-06、月次レポートと同じ)。関税は税抜の原価に12.5%のまま。値は ops_finance と共通
+COST_TAX = of.JP_COST_TAX_FACTOR
 FEE_CACHE_DAYS = 30
 DEFAULT_META = Path(__file__).with_name('dashboard_meta.json')
 DEFAULT_FEE_CACHE = Path.home() / '.cache' / 'dashboard_fees.json'
@@ -282,7 +284,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         if not price or cost_jpy is None:
             return None
         f = fees.total(asin, price)
-        return None if f is None else price - f - cost_jpy / USD_JPY
+        return None if f is None else price - f - cost_jpy * COST_TAX / USD_JPY
 
     def main_sku(asin, skus):
         return sorted(skus, key=lambda s: (-sales_by_sku.get(s, 0), prices.get(s) is None))[0]
@@ -394,20 +396,21 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
     # 販売可能数を古い便から割り振る
     sell_left = dict(inv)
     for r in sorted(item_rows, key=lambda r: r['n']):
-        c = r['cost_jpy'] / USD_JPY
+        c = r['cost_jpy'] / USD_JPY   # 税抜(関税の元)
+        ct = c * COST_TAX             # 税込(利益に引く原価)
         proceeds = r['revenue'] - r['fees']
         left = r['sent'] - r['sold'] - r['lost']
         u = remaining_unit_profit(r['asin'], r['cost_jpy'])
         r['p_now'], r['f_now'] = base_price(r['asin'])
         ship_cost = r['sent'] * (r['ipu'] + c * DUTY_RATE)
-        proj_b = None if u is None else proceeds - r['sold'] * c + left * u - r['lost'] * c
+        proj_b = None if u is None else proceeds - r['sold'] * ct + left * u - r['lost'] * ct
         if r['cid']:
             take = min(sell_left.get(r['asin'], 0), max(left, 0))
             sell_left[r['asin']] = sell_left.get(r['asin'], 0) - take
             r['sellable'] = take
         else:
             r['sellable'] = ''
-        r.update(left=left, cost_usd=r['sent'] * c, proceeds_usd=proceeds, profit_now=proceeds - r['sent'] * c,
+        r.update(left=left, cost_usd=r['sent'] * ct, proceeds_usd=proceeds, profit_now=proceeds - r['sent'] * ct,
                  ship_usd=ship_cost, unit_profit=u, proj_before=proj_b,
                  proj_after=None if proj_b is None else proj_b - ship_cost)
 
@@ -434,7 +437,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             bases.add(basis)
             t = items_t.setdefault(r['asin'], {'qty': 0, 'price': price, 'fee': round(fee, 4), 'cost_usd': 0.0})
             t['qty'] += r['sent']
-            t['cost_usd'] += r['sent'] * r['cost_jpy'] / USD_JPY
+            t['cost_usd'] += r['sent'] * r['cost_jpy'] * COST_TAX / USD_JPY
         if not items_t:
             print(f'{x["ship"]}の目標は価格か手数料が取れず、今回は記録しない')
             continue
@@ -443,7 +446,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         proceeds_t = sum(t['qty'] * (t['price'] - t['fee']) for t in items_t.values())
         profit_t = proceeds_t - cost_t - ship_t
         targets[cid] = {
-            'frozen_on': today, 'shipped_on': shipped_on,
+            'frozen_on': today, 'shipped_on': shipped_on, 'cost_basis': 'tax_incl',
             'basis': 'restored_first_sale' if 'first_sale' in bases or 'first_snapshot' in bases else 'at_shipping',
             'ship_usd': round(ship_t, 2), 'cost_usd': round(cost_t, 2), 'proceeds_usd': round(proceeds_t, 2),
             'profit_usd': round(profit_t, 2), 'roi': round(profit_t / (cost_t + ship_t), 4) if cost_t + ship_t else None,
@@ -563,9 +566,10 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             trk = sorted({(p['carrier'] or '', p['tracking_no'] or '') for p in ps if p['tracking_no']})
             dom.append(f'{sup} ' + ' '.join(f'{c} {t}'.strip() for c, t in trk) if trk else f'{sup} 未発送')
         units = sum(p['quantity'] or 0 for p in nxt)
-        cost = sum(p['amount_jpy'] or 0 for p in nxt) / USD_JPY
+        cost_ex = sum(p['amount_jpy'] or 0 for p in nxt) / USD_JPY   # 税抜(関税の元)
+        cost = cost_ex * COST_TAX
         intl_only = units * intl_est
-        duty = cost * DUTY_RATE
+        duty = cost_ex * DUTY_RATE
         pb = tot(n, 'proj_before')
         stage, status = (2, '自宅着（納品プラン前）') if all_home else (1, '国内輸送中' if any_shipped else '仕入れ先の発送待ち')
         shipments_out.append(dict(
@@ -627,7 +631,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             p['sold_pending'] += r['pending']
             p['lost'] += r['lost']
             if r['sold']:
-                p['sold_profit'] += r['proceeds_usd'] - r['sold'] * r['cost_jpy'] / USD_JPY
+                p['sold_profit'] += r['proceeds_usd'] - r['sold'] * r['cost_jpy'] * COST_TAX / USD_JPY
                 p['has_sold'] = True
         p['order'] = min(p['order'], (r['n'], r['product']))
     for a, x in pipe.items():
