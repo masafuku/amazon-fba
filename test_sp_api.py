@@ -267,7 +267,7 @@ class TestAllocateOrderShipping(unittest.TestCase):
         }])
         summary = of.compute_finance_summary(days=30, usd_to_jpy=150.0)
         # 着地原価/個 = ¥200(商品単価) + ¥50(送料按分) = ¥250 -> $250/150 * 2個 = $3.33...
-        self.assertAlmostEqual(summary["cogsUsd"], (250 / 150.0) * 2, places=2)
+        self.assertAlmostEqual(summary["cogsUsd"], (250 * 1.1 / 150.0) * 2, places=2)  # 原価は税込(×1.1)
 
 
 class TestPerProductPnl(unittest.TestCase):
@@ -308,7 +308,7 @@ class TestPerProductPnl(unittest.TestCase):
         self.assertEqual(row["units"], 2)
         self.assertAlmostEqual(row["revenueUsd"], 14.98)
         self.assertAlmostEqual(row["feesUsd"], -2.0)
-        self.assertAlmostEqual(row["cogsUsd"], (195 / 150.0) * 2, places=2)
+        self.assertAlmostEqual(row["cogsUsd"], (195 * 1.1 / 150.0) * 2, places=2)
 
     def test_multi_asin_order_splits_fees_by_quantity(self):
         of.upsert_sp_orders([{
@@ -378,7 +378,8 @@ class TestShipmentPnl(unittest.TestCase):
         self.assertEqual(row["shipmentConfirmationId"], "FBA1")
         self.assertEqual(row["unitsShipped"], 30)
         self.assertEqual(row["unitsSold"], 0)
-        self.assertAlmostEqual(row["costUsd"], (195 / 150.0) * 30, places=2)
+        self.assertAlmostEqual(row["costUsd"], (195 * 1.1 / 150.0) * 30, places=2)
+        self.assertAlmostEqual(row["dutyUsd"], (195 / 150.0) * 30 * 0.125, places=2)  # 関税は税抜の原価の12.5%のまま
         self.assertAlmostEqual(row["revenueUsd"], 0.0)
 
     def test_fifo_allocates_sales_to_earliest_shipment_first(self):

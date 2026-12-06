@@ -32,6 +32,7 @@ import ops_finance as of
 
 USD_JPY = 150.0
 DUTY_RATE = 0.125
+COST_TAX = of.JP_COST_TAX_FACTOR   # 原価は税込で数える(関税は税抜の12.5%)
 REFERRAL = 0.15
 ELASTICITY = 3.0
 BAND = (0.5, 1.5)
@@ -107,12 +108,12 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
 
     cost_unit = {}
     for r in item_rows:
-        cost_unit.setdefault(r['asin'], r['cost_jpy'] / USD_JPY)
+        cost_unit.setdefault(r['asin'], r['cost_jpy'] / USD_JPY * COST_TAX)   # 税込(利益に引く原価)
 
     def breakeven_price(asin):
         p0, f0 = base.get(asin, (None, None))
         c = cost_unit[asin]
-        need = c + intl_unit + c * duty_rate
+        need = c + intl_unit + c / COST_TAX * duty_rate   # 関税は税抜の原価に対して
         if p0 is None or f0 is None:
             return need / 0.55
         return (need + f0 - REFERRAL * p0) / (1 - REFERRAL)
@@ -351,13 +352,13 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
     """1ページ目の累計グラフ用。日ごとの売上・利益と累計。
     profit = 売れた分だけの利益(手取り − 原価 − 国際送料・関税。1個ずつ)。cash = 便ごとの累計利益(ship_trend)の合計で、
     発送した分の原価・送料を全部引いた「投下コスト込み」。"""
-    from dashboard_snapshot import DUTY_RATE, USD_JPY
+    from dashboard_snapshot import COST_TAX, DUTY_RATE, USD_JPY
     unit, unit_pre = {}, {}
     for r in ctx['item_rows']:
         if r['cid']:
             c = (r['cost_jpy'] or 0) / USD_JPY
-            unit_pre[(r['n'], r['asin'])] = c   # 送料前の利益用(国際送料・関税を引かない。AWS側の定義)
-            unit[(r['n'], r['asin'])] = c + ctx['intl_est'] + c * DUTY_RATE   # ストックの表と同じ見積もり(1個$0.742＋原価の12.5%)
+            unit_pre[(r['n'], r['asin'])] = c * COST_TAX   # 送料前の利益用(国際送料・関税を引かない。AWS側の定義)
+            unit[(r['n'], r['asin'])] = c * COST_TAX + ctx['intl_est'] + c * DUTY_RATE   # ストックの表と同じ見積もり(1個$0.742＋原価の12.5%)
     day = defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])   # 個数, 売上, 手取り, 利益(送料後), 利益(送料前)
     for a in ctx['alloc']:
         if not a['date']:

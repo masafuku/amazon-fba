@@ -1670,7 +1670,7 @@ def load_finance_summary(days: int = 30, usd_to_jpy: float = 150.0):
             estimated_revenue_usd += amount
     estimated_fees_usd = sum(estimated_fees_by_order.values())
     fees_usd = sum(fees_by_order.values()) + estimated_fees_usd
-    cogs_usd = sum((cost_by_asin.get(o['asin'], 0) or 0) / usd_to_jpy * (o['quantity'] or 0) for o in orders)
+    cogs_usd = sum((cost_by_asin.get(o['asin'], 0) or 0) * JP_COST_TAX_FACTOR / usd_to_jpy * (o['quantity'] or 0) for o in orders)
     fixed_cost_period_usd = (monthly_fixed_jpy / usd_to_jpy) * (days / 30.0)
     net_profit_usd = revenue_usd - fees_usd - cogs_usd - fixed_cost_period_usd
 
@@ -1930,7 +1930,7 @@ def load_finance_products(days: int = 30, usd_to_jpy: float = 150.0):
     result = []
     for asin, entry in by_asin.items():
         cogs_jpy_per_unit = cost_by_asin.get(asin, 0) or 0
-        cogs_usd = (cogs_jpy_per_unit / usd_to_jpy) * entry['units']
+        cogs_usd = (cogs_jpy_per_unit * JP_COST_TAX_FACTOR / usd_to_jpy) * entry['units']
         net_profit_usd = entry['revenueUsd'] - entry['feesUsd'] - cogs_usd
         result.append({
             'asin': asin,
@@ -1954,6 +1954,8 @@ def load_finance_products(days: int = 30, usd_to_jpy: float = 150.0):
 # 入れると、その便だけ見積りを置き換える。
 INTL_SHIPPING_JPY_PER_UNIT_ESTIMATE = 7917 / 90
 IMPORT_DUTY_RATE_ESTIMATE = 0.125
+# 仕入れ原価は消費税込(×1.1)で数える(CEO 2026-12-06)。関税は税抜の原価に12.5%のまま。ops_finance.pyと同じ値
+JP_COST_TAX_FACTOR = 1.1
 SHIPMENT_INTL_COSTS_DDL = '''
     CREATE TABLE IF NOT EXISTS shipment_intl_costs (
         shipment_confirmation_id TEXT PRIMARY KEY,
@@ -2190,7 +2192,7 @@ def load_finance_shipments(usd_to_jpy: float = 150.0):
             asin = item['asin']
             qty_shipped = item['quantity'] or 0
             total_units_shipped += qty_shipped
-            total_cost_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped
+            total_cost_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped * JP_COST_TAX_FACTOR
             domestic_shipping_usd += (domestic_shipping_for(asin, as_of) / usd_to_jpy) * qty_shipped
             duty_estimate_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped * IMPORT_DUTY_RATE_ESTIMATE
 
