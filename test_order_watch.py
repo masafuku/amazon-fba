@@ -177,16 +177,20 @@ class TestStockText(unittest.TestCase):
         with mock.patch.object(order_watch, 'fetch_live_fulfillable', lambda s: live):
             return order_watch.stock_text({'ASIN': asin, 'SellerSKU': sku}, {asin: row} if row else {})
 
-    def test_remaining_uses_live_count_plus_receiving_and_shows_days(self):
+    def test_sellable_uses_live_count_and_shows_receiving_separately_and_days(self):
         row = pipe_row(fba=99, receiving=2, sold_30d=20, in_stock_days=10)   # 1日2個
-        self.assertEqual(self.text(row, live=10), ' → 残り12個（約6日分）')   # 在庫データの99は使わない
+        self.assertEqual(self.text(row, live=10), ' → 売れる10個（受領中2個）（約6日分）')   # 在庫データの99は使わない。受領中は別に出す
 
     def test_falls_back_to_snapshot_and_says_approximately(self):
-        self.assertEqual(self.text(pipe_row(fba=8), live=None), ' → 残り約8個')
+        self.assertEqual(self.text(pipe_row(fba=8), live=None), ' → 売れる約8個')
 
     def test_low_stock_gets_warning_mark(self):
-        self.assertEqual(self.text(pipe_row(fba=3), live=3), ' → ⚠ 残り3個')
-        self.assertEqual(self.text(pipe_row(fba=4), live=4), ' → 残り4個')
+        self.assertEqual(self.text(pipe_row(fba=3), live=3), ' → ⚠ 売れる3個')
+        self.assertEqual(self.text(pipe_row(fba=4), live=4), ' → 売れる4個')
+
+    def test_receiving_only_is_not_counted_as_sellable_and_warns(self):
+        # 受領が止まった分(受領中12)だけの商品は「売れる0個」。残り13個と出して売れる数を多く見せない
+        self.assertEqual(self.text(pipe_row(fba=1, receiving=12), live=0), ' → ⚠ 売れる0個（受領中12個）')
 
     def test_zero_stock_shows_transit_or_warns_when_none(self):
         self.assertEqual(self.text(pipe_row(transit=10), live=0), ' → 在庫は輸送中（10個）')

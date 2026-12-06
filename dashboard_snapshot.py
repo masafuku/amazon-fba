@@ -253,10 +253,17 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
                ORDER BY occurred_on'''):
         events[ref].setdefault(t, {**json.loads(det or '{}'), 'date': d})
     lost = defaultdict(int)          # (確認番号, ASIN) -> 個数
+    reimb = defaultdict(float)       # (確認番号, ASIN) -> Amazonの補償金(USD)。売上には入れず、紛失の損失と相殺する
+    reimb_total = defaultdict(float)  # 確認番号 -> 補償金の合計
+    reimb_on = {}                    # (確認番号, ASIN) -> 補償金を受け取った日(推移グラフで、その日から効かせる)
     lost_notes = defaultdict(list)
     for ref, d, det in conn.execute("SELECT ref, occurred_on, detail FROM ops_events WHERE event_type = 'fba_lost'"):
         x = json.loads(det or '{}')
         lost[(ref, x.get('asin'))] += x.get('qty') or 0
+        reimb[(ref, x.get('asin'))] += x.get('reimbursedUsd') or 0
+        reimb_total[ref] += x.get('reimbursedUsd') or 0
+        if x.get('reimbursedUsd'):
+            reimb_on[(ref, x.get('asin'))] = d
         lost_notes[ref].append(f"{x.get('product') or names.get(x.get('asin'), '')}は{x.get('sent')}個送ってAmazonの受け取りが"
                                f"{x.get('received')}個。足りない{x.get('qty')}個は紛失として処理（{md(d)}）")
     intl_costs = {r[0]: r[1] for r in conn.execute('SELECT shipment_confirmation_id, shipping_jpy FROM shipment_intl_costs')}
@@ -327,12 +334,15 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             item_rows.append(dict(ship=label, n=n, cid=cid, asin=a, product=names.get(a, a), sent=x['qty'],
                                   received=x['received'], sold=sold, pending=pend, revenue=rev, fees=fee,
                                   cost_jpy=landed(a, s['deliveryWindowStart']), ipu=ipu,
-                                  lost=lost.get((cid, a), 0), sku=main_sku(a, x['skus'])))
+                                  lost=lost.get((cid, a), 0), reimb=reimb.get((cid, a), 0.0), reimb_on=reimb_on.get((cid, a)),
+                                  sku=main_sku(a, x['skus'])))
         ship_rows.append(dict(n=n, ship=label, s=s, units=units))
 
     # 次の便: 最後の納品プランを作った後に注文した仕入れ(まだ納品プランに入っていない)
     last_created = max((created.get(s['shipmentConfirmationId']) or '' for s in ships), default='')[:10]
-    nxt = [p for p in purchases if p['asin'] and (p['order_date'] or '') > last_created]
+    # 次の便に入れない商品(CEO判断で保留中: ぺんてる 2026-12-06。ブランド申請が却下されAHR回復待ち)
+    HELD_ASINS = {'B0C8JQ3L56', 'B0081G1U04'}
+    nxt = [p for p in purchases if p['asin'] and p['asin'] not in HELD_ASINS and (p['order_date'] or '') > last_created]
     next_n = len(ships) + 1
     next_by_asin = defaultdict(lambda: {'qty': 0, 'home': 0, 'amount': 0.0})
     for p in nxt:
@@ -344,7 +354,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
     for a, x in next_by_asin.items():
         item_rows.append(dict(ship=f'第{next_n}便', n=next_n, cid='', asin=a, product=names.get(a, a), sent=x['qty'],
                               received=None, sold=0, pending=0, revenue=0.0, fees=0.0,
-                              cost_jpy=x['amount'] / x['qty'] if x['qty'] else 0, ipu=next_ipu.get(a, intl_est), lost=0, sku=None))
+                              cost_jpy=x['amount'] / x['qty'] if x['qty'] else 0, ipu=next_ipu.get(a, intl_est), lost=0, reimb=0.0, reimb_on=None, sku=None))
 
     # SKUの対応(ASIN -> 出品SKU)。次の便の商品は出品一覧から
     asin_skus = defaultdict(set)
@@ -403,7 +413,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         u = remaining_unit_profit(r['asin'], r['cost_jpy'])
         r['p_now'], r['f_now'] = base_price(r['asin'])
         ship_cost = r['sent'] * (r['ipu'] + c * DUTY_RATE)
-        proj_b = None if u is None else proceeds - r['sold'] * ct + left * u - r['lost'] * ct
+        proj_b = None if u is None else proceeds - r['sold'] * ct + left * u - r['lost'] * ct + r['reimb']
         if r['cid']:
             take = min(sell_left.get(r['asin'], 0), max(left, 0))
             sell_left[r['asin']] = sell_left.get(r['asin'], 0) - take
@@ -470,7 +480,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             f_now = r['f_now'] if r['f_now'] is not None else ti['fee']
             vp = (r['revenue'] + q_r * p_now) - (q_s + q_r) * ti['price']
             vf = (q_s + q_r) * ti['fee'] - (r['fees'] + q_r * f_now)
-            vl = -q_l * (ti['price'] - ti['fee'])
+            vl = -q_l * (ti['price'] - ti['fee']) + r['reimb']   # 紛失で失った手取りから、Amazonの補償金を引く
             v['price'] += vp
             v['fee'] += vf
             v['lost'] += vl
@@ -520,6 +530,9 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         duty = s['dutyUsd'] or 0
         intl = intl_only + duty
         notes = list(lost_notes.get(cid, []))
+        reimb_sum = reimb_total.get(cid, 0.0)
+        if reimb_sum:
+            notes.append(f'Amazonから紛失の補償金${reimb_sum:.2f}を受け取り、売上には入れず紛失の損失と相殺しています')
         if stage == 5:
             if received < units:
                 notes.append(f'Amazonが受け取ったのは{units}個中{received}個')
@@ -536,8 +549,8 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             d_fc=md((ev.get('fba_checked_in') or ev.get('fba_receiving') or {}).get('date')),
             d_done=md((ev.get('fba_closed') or {}).get('date')),
             items=len({r['asin'] for r in item_rows if r['n'] == n}), units=units, received=received, sold=sold,
-            cost_usd=r2(cost), intl_usd=r2(intl), proceeds_usd=r2(proceeds), profit_now=r2(proceeds - cost - intl),
-            recovery=round(proceeds / (cost + intl), 3) if cost + intl else '', projected=r2(None if pb is None else pb - intl),
+            cost_usd=r2(cost), intl_usd=r2(intl), proceeds_usd=r2(proceeds), profit_now=r2(proceeds - cost - intl + reimb_sum),
+            recovery=round((proceeds + reimb_sum) / (cost + intl), 3) if cost + intl else '', projected=r2(None if pb is None else pb - intl),
             note='。'.join(notes), intl_only=r2(intl_only), duty=r2(duty),
             track_intl=('FedEx ' + str(shipped.get('courierTrackingNo') or shipped.get('trackingNo') or '')).strip(),
             kg=shipped.get('actualKg') or '', vol_kg=shipped.get('volumetricKg') or '', track_dom='',
