@@ -808,6 +808,11 @@ def main():
         if rows:
             write_csv(out / f'{name}.csv', rows)
     write_embeds(out)
+    try:   # 月次と日次の数字の突き合わせ(ずれたときは画面に出すだけ。通知は送らない)
+        import dashboard_check
+        dashboard_check.main([str(out)])
+    except Exception as exc:   # noqa: BLE001  チェックが失敗しても集計は止めない
+        print('突き合わせに失敗:', exc)
     print(json.dumps({'today': args.today, 'products': len(stock), 'shipments': len(ships), 'items': len(items),
                       'fee_api_calls': fees.calls, 'out': str(out)}, ensure_ascii=False))
 
