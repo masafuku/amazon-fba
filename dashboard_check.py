@@ -1,5 +1,5 @@
 """毎朝の数字の突き合わせ。月次レポートの表と、「FBA在庫と販売」の日次の表が、同じ数字になっているかを確かめる。
-ずれていたらDiscordに知らせる(ずれが無い日は何も送らない)。dashboard_snapshot.py の最後と、単体(python3 dashboard_check.py)で動く。
+ずれていたら画面に出して、終了コード1を返す(通知は送らない。CEO 2026-12-06)。毎朝のタスクが読んで報告する。dashboard_snapshot.py の最後と、単体(python3 dashboard_check.py)で動く。
 
 確かめること(同じ計算から作っているので、ずれたら計算の途中でバグか、片方の古いデータが混ざった合図):
   1. 月ごとの合計(month_summary)の 個数・売上・利益 = 売上推移(sales_trend)の同じ月の合計
@@ -69,20 +69,13 @@ def check(out: Path) -> list:
 
 
 def main(argv: list | None = None) -> int:
-    args = [a for a in (argv if argv is not None else sys.argv[1:]) if not a.startswith('--')]
+    args = [a for a in (argv if argv is not None else sys.argv[1:]) if not a.startswith('--')]   # --no-notify は古い指定。無視する
     out = Path(args[0]) if args else DEFAULT_OUT
     problems = check(out)
     if not problems:
         print('突き合わせ: 月次と日次の数字は一致しています')
         return 0
-    text = '⚠ 月次レポートと「FBA在庫と販売」の数字がずれています\n' + '\n'.join('・' + p for p in problems)
-    print(text)
-    if '--no-notify' not in (argv if argv is not None else sys.argv[1:]):
-        try:
-            import notify
-            notify.send(text)
-        except Exception as exc:   # noqa: BLE001  通知に失敗しても集計は止めない
-            print('通知に失敗:', exc, file=sys.stderr)
+    print('⚠ 月次レポートと「FBA在庫と販売」の数字がずれています\n' + '\n'.join('・' + p for p in problems))
     return 1
 
 

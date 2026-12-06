@@ -808,7 +808,7 @@ def main():
         if rows:
             write_csv(out / f'{name}.csv', rows)
     write_embeds(out)
-    try:   # 月次と日次の数字の突き合わせ(ずれたときだけDiscordに知らせる)
+    try:   # 月次と日次の数字の突き合わせ(ずれたときは画面に出すだけ。通知は送らない)
         import dashboard_check
         dashboard_check.main([str(out)])
     except Exception as exc:   # noqa: BLE001  チェックが失敗しても集計は止めない
