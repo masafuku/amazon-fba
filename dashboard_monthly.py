@@ -75,3 +75,72 @@ def build_all(ctx: dict, stock_rows: list, usd_jpy: float, cost_tax: float, duty
     tables = build_sales_tables(ctx, usd_jpy, cost_tax, duty_rate)
     tables['month_stock'] = build_stock_table(stock_rows)
     return tables
+
+
+# ---------- お金の出入り(money) ----------
+# 資金繰り(dashboard_cashflow.py)の取引一覧から、月ごとの表を作る。月次レポートの money.csv と同じ列。
+# 仕入れ・輸送費は注文/発送した月、入金はWiseに着いた月。円で払った分は円、ドルで入った分はドル。
+# 為替は最新レート(資金繰りと同じ。CEO 2026-12-06)。為替の行(key=usdjpy、month=all)も出す。
+import re
+
+AMAZON_PLAN_USD = 43.99   # Amazon月額プラン料(決済で実際に引かれた額が無い月の仮置き)
+MONEY_COLS = ('month', 'key', 'label', 'group', 'usd', 'jpy', 'note')
+
+
+def _num(v):
+    return None if v in (None, '') else float(v)
+
+
+def build_money(items: list, months: list, usdjpy: float) -> list:
+    """items: cashflow_items.csv の行(辞書)。months: ['2026-10', ...]。"""
+    out = []
+
+    def add(month, key, label, group, usd=None, jpy=None, note=''):
+        out.append({'month': month, 'key': key, 'label': label, 'group': group,
+                    'usd': '' if usd is None else round(usd, 2),
+                    'jpy': '' if jpy is None else (round(jpy) if abs(jpy - round(jpy)) < 0.005 else round(jpy, 2)), 'note': note})
+
+    top = [r for r in items if str(r['level']) == '0']
+    last_income = max((r for r in top if r['group'] == 'Amazon入金' and str(r['additive']) == '1'), key=lambda r: r['date'], default=None)
+    pending = next((r for r in top if r['status'] == '入金待ち'), None)
+    pending_month = None
+    if pending and last_income:
+        m = re.search(r'〜(\d+)/(\d+)', last_income['label'])   # 最後に締まった決済の終わりの月に、入金待ちを入れる
+        if m:
+            pending_month = f"{last_income['date'][:4]}-{int(m.group(1)):02d}"
+    for mo in months:
+        mine = [r for r in top if r['date'][:7] == mo]
+        sup = {}
+        for r in mine:
+            if r['group'] == 'SD仕入れ':
+                name = r['label'].split('（')[0]
+                sup[name] = sup.get(name, 0.0) + float(r['jpy'])
+        for name, jpy in sup.items():
+            add(mo, f'purchase_{name}', name, '仕入れ', jpy=jpy)
+        for r in mine:
+            if r['group'] == 'TNK国際送料':
+                add(mo, f"ship_tnk_{r['label']}", r['label'], '輸送費', jpy=float(r['jpy']),
+                    note='請求書の実額' if r['status'] == '確定' else '見積もり（請求前）')
+        dom = [r for r in mine if r['group'] == '国内送料']
+        if dom:
+            ships = [m.group(1) for r in dom for m in [re.search(r'第(\d+)便', r['label'])] if m]
+            add(mo, 'ship_dom', f"国内送料（第{'・第'.join(ships)}便）", '輸送費', jpy=sum(float(r['jpy']) for r in dom),
+                note='仮を含む' if any(r['status'] == '仮' for r in dom) else '実額')
+        add(mo, 'duty', '関税', '関税', usd=0, jpy=0, note='未請求')
+        paid = [r for r in mine if r['group'] == 'Amazon入金' and r['additive'] in (1, '1')]
+        add(mo, 'in_paid', 'Amazonから振り込まれた分', '入金', usd=sum(float(r['usd']) for r in paid),
+            jpy=sum(float(r['jpy']) for r in paid), note=f'{len(paid)}件の決済(Wiseに着いた月で数える)' if paid else 'この月の着金はなし')
+        if pending and mo == pending_month:
+            add(mo, 'in_pending', '入金待ち', '入金', usd=float(pending['usd']), jpy=float(pending['jpy']), note='進行中の決済')
+        kids = [r for r in items if str(r['level']) == '1' and r['date'][:7] == mo and r['group'] == 'Amazon入金']
+        refund = -sum(float(r['usd']) for r in kids if r['label'] in ('返金(差引)', '保管料'))
+        add(mo, 'refund_storage', '返金・保管料（決済済み分）', '調整', usd=refund, jpy=refund * usdjpy,
+            note='決済済みの分だけ。未決済の分は次の決済で分かる')
+        plan = [r for r in kids if r['label'] == '月額プラン料']
+        plan_usd = -sum(float(r['usd']) for r in plan) if plan else AMAZON_PLAN_USD
+        add(mo, 'amazon_plan', 'Amazon月額プラン料', '固定費', usd=plan_usd, jpy=plan_usd * usdjpy,
+            note='決済で実際に引かれた額' if plan else '仮置き（この月の決済でまだ引かれていない）')
+        keepa = [r for r in mine if r['label'].startswith('Keepa月額')]
+        add(mo, 'keepa_plan', 'Keepa月額（€29）', '固定費', jpy=sum(float(r['jpy']) for r in keepa), note='毎月2日にカード払い')
+    add('all', 'usdjpy', '為替（1ドル）', '為替', usd=1, jpy=usdjpy, note='最新レート')
+    return out

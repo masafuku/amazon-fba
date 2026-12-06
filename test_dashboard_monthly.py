@@ -34,5 +34,35 @@ class TestMonthly(unittest.TestCase):
         self.assertEqual(dm.build_stock_table(rows), [{'product': 'P', 'amazon': 4, 'elsewhere': 7, 'total': 11}])
 
 
+def item(date, group, label, jpy='', usd='', status='', level=0, additive=1):
+    return {'level': level, 'date': date, 'group': group, 'label': label, 'jpy': jpy, 'usd': usd, 'status': status, 'additive': additive}
+
+
+class TestMoney(unittest.TestCase):
+    def test_money_rows(self):
+        items = [
+            item('2026-11-11', 'SD仕入れ', '丸進（11/11注文・2件）', jpy=1000),
+            item('2026-11-27', 'SD仕入れ', '丸進（11/27注文・1件）', jpy=500),
+            item('2026-11-11', 'SD仕入れ', 'ばら ×3', jpy=300, level=1),          # 子の行は数えない
+            item('2026-11-09', 'TNK国際送料', 'TNK国際送料 第3便（91個）', jpy=8006, status='見積り'),
+            item('2026-11-05', '国内送料', '国内送料 第3便（自宅→TNK）', jpy=1890, status='仮'),
+            item('2026-11-25', 'Amazon入金', 'Amazon入金（決済 11/9〜11/23）', jpy=1610, usd=10.0, status='確定'),
+            item('2026-11-25', 'Amazon入金', '返金(差引)', jpy=-161, usd=-1.0, level=1),
+            item('2026-11-25', 'Amazon入金', '月額プラン料', jpy=-7085, usd=-43.99, level=1),
+            item('2026-12-02', '月額', 'Keepa月額（€29）', jpy=5045, status='確定'),
+            item('2026-12-06', 'Amazon入金', '入金待ち（進行中の決済・累計に入れない）', jpy=3220, usd=20.0, status='入金待ち', additive=0),
+        ]
+        rows = {(r['month'], r['key']): r for r in dm.build_money(items, ['2026-11', '2026-12'], 161.0)}
+        self.assertEqual(rows[('2026-11', 'purchase_丸進')]['jpy'], 1500)
+        self.assertEqual(rows[('2026-11', 'ship_dom')]['note'], '仮を含む')
+        self.assertEqual(rows[('2026-11', 'in_paid')]['usd'], 10.0)
+        self.assertEqual(rows[('2026-11', 'in_pending')]['usd'], 20.0)     # 入金待ちは、最後に締まった決済の終わりの月(11月)に入れる
+        self.assertNotIn(('2026-12', 'in_pending'), rows)
+        self.assertEqual(rows[('2026-11', 'refund_storage')]['usd'], 1.0)
+        self.assertEqual(rows[('2026-11', 'amazon_plan')]['note'], '決済で実際に引かれた額')
+        self.assertEqual(rows[('2026-12', 'keepa_plan')]['jpy'], 5045)
+        self.assertEqual(rows[('all', 'usdjpy')]['jpy'], 161.0)
+
+
 if __name__ == '__main__':
     unittest.main()
