@@ -803,6 +803,10 @@ def main():
     write_csv(out / 'shipments_pre.csv', shipments_pre(ships, targets))
     for name in ('ship_trend', 'price_trend', 'plans'):   # 送料前の版。artifact(送料後)は読まない。AWSの画面用
         write_csv(out / f'{name}_pre.csv', trend_pre[name])
+    import dashboard_monthly   # 月次レポート用の表(同じ計算から作る。CEO 2026-12-06)
+    for name, rows in dashboard_monthly.build_all(ctx, stock, USD_JPY, COST_TAX, DUTY_RATE).items():
+        if rows:
+            write_csv(out / f'{name}.csv', rows)
     write_embeds(out)
     print(json.dumps({'today': args.today, 'products': len(stock), 'shipments': len(ships), 'items': len(items),
                       'fee_api_calls': fees.calls, 'out': str(out)}, ensure_ascii=False))
