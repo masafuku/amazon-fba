@@ -214,7 +214,8 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
     conn.row_factory = None
     for c in changes:
         verdict = prv.review_change(conn, c, today)
-        if not verdict['verdict'].startswith('途中経過'):
+        # 判断保留(在庫が無くて測れない等)は毎日同じ行が並ぶだけなので出さない(CEO 2026-12-03)。
+        if not verdict['verdict'].startswith(('途中経過', '判断保留')):
             lines.append(f"・振り返り {display_name(names.get(c['asin']) or c['sku'])}"
                          f"（{c['changed_on'][5:]} {_money(c['old_min'])}→{_money(c['new_min'])}）: {verdict['verdict']}")
     return lines, len(proposals)
@@ -244,6 +245,15 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     lines += sales_lines(sold, names)
     lines += ['', '★やること'] + (todo or ['なし'])
     lines += ['', '在庫の変化'] + (changes or ['・なし'])
+    if not evening:
+        # 毎朝7時の自動送信(review_request.py --auto、CEO 2026-12-09)の結果。動いていなければ出さない
+        try:
+            import review_request
+            review = review_request.summary_lines(since_iso)
+        except Exception as exc:
+            review = [f'・結果を読めませんでした: {exc}']
+        if review:
+            lines += ['', '評価のお願い'] + review
     if not line_mode:
         lines += ['', '新しい動き'] + ([f'・{m}' for m in moved] or ['・なし'])
     if prices:

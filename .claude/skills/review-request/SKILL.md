@@ -1,11 +1,15 @@
 ---
 name: review-request
-description: 出荷済みの注文にAmazon定型の「レビューとセラー評価のお願い」を送る手順。「レビュー依頼送れる？」「レビュー依頼を送って」「レビュー返ってきてる？」と言われたときに使う。予行演習で一覧を出し、CEOの承認を得てから送る。自動では送らない。
+description: 出荷済みの注文にAmazon定型の「レビューとセラー評価のお願い」を送る手順。「レビュー依頼送れる？」「レビュー依頼を送って」「レビュー返ってきてる？」と言われたときに使う。2026-12-09から毎朝7時(JST)にAWSで自動送信し、結果は朝8:30のまとめに出る。手で送るときは予行演習→承認→送信。
 ---
 
 # レビュー依頼(Solicitations API)
 
-**自動では送らない(CEO 2026-11-11)。毎回、予行演習の一覧を見せて「はい」をもらってから送る。**
+**2026-12-09 CEO決定で自動化**: AWSのcron(毎朝7:00 JST=米国東部の前日17時)で `review_request.py --auto` が送る。
+結果は ledger_state `review_request_last_run` に残り、朝8:30のまとめ(Discord・LINE)の「評価のお願い」欄に出る。ログは AWS `logs/review_request.log`。
+- 安全策: 返金・返品の申し込み(FBA返品レポート)がある注文は送らない／送れる注文が30件(DAILY_CAP)を超えたら1件も送らず知らせる／
+  停止は AWS作業ディレクトリで `touch .review_request_stop`(消せば再開)。「止めて」と言われたらこれ。
+- 手で送るとき(「今送って」等)は従来どおり、下の予行演習を見せて「はい」をもらってから送る。
 背景と送った履歴はメモ [[seller-feedback-buybox]]。セラー評価が少ないとBuy Boxが取れず売れないので、評価を増やすために送る。
 
 SSH: `ssh -i ~/.ssh/LightsailDefaultKey-ap-northeast-1.pem ubuntu@52.199.161.97`
@@ -49,4 +53,4 @@ ssh -i $K ubuntu@52.199.161.97 'cd /home/ubuntu/work/amazon-fba && PYTHONPATH=. 
 
 - 送れるのは配達の5〜30日後、1注文1回だけ。文面はAmazonの定型で変えられない。
 - 返金のあった注文には送らない(スクリプトがFinances APIで除外)。
-- 定期実行・同期への組み込みはしない(CEO決定)。
+- 定期実行はcronの `--auto` だけ(sp_api_sync等の同期には組み込まない)。
