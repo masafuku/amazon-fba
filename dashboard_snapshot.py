@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ops_finance as of
+import pricing_rule as pr   # 関税率は原産国別(中国製33%・その他12.5%)
 import stock_ledger as sl
 from sp_api import client as sp
 from sp_api.config import settings
@@ -419,7 +420,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         left = r['sent'] - r['sold'] - r['lost']
         u = remaining_unit_profit(r['asin'], r['cost_jpy'])
         r['p_now'], r['f_now'] = base_price(r['asin'])
-        ship_cost = r['sent'] * (r['ipu'] + c * DUTY_RATE)
+        ship_cost = r['sent'] * (r['ipu'] + c * pr.duty_rate(r['asin']))
         proj_b = None if u is None else proceeds - r['sold'] * ct + left * u - r['lost'] * ct + r['reimb']
         if r['cid']:
             take = min(sell_left.get(r['asin'], 0), max(left, 0))
@@ -589,7 +590,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         cost_ex = sum(p['amount_jpy'] or 0 for p in nxt) / USD_JPY   # 税抜(関税の元)
         cost = cost_ex * COST_TAX
         intl_only = units * intl_est
-        duty = cost_ex * DUTY_RATE
+        duty = sum((p['amount_jpy'] or 0) * pr.duty_rate(p['asin']) for p in nxt) / USD_JPY   # 原産国別
         pb = tot(n, 'proj_before')
         stage, status = (2, '自宅着（納品プラン前）') if all_home else (1, '国内輸送中' if any_shipped else '仕入れ先の発送待ち')
         shipments_out.append(dict(
@@ -683,7 +684,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             p['price'] = price
             p['cost_jpy'] = None if cj is None else round(cj)
             p['unit_profit'] = unit_profit(a, price, cj) if price and cj is not None else None
-            p['ship_per_unit'] = None if cj is None else intl_est + cj / USD_JPY * DUTY_RATE
+            p['ship_per_unit'] = None if cj is None else intl_est + cj / USD_JPY * pr.duty_rate(a)
     # FBA在庫の内訳(倉庫間移動中・FC受領中・調査中)。積み上げグラフの区分(CEO 11/21)
     import fba_status
     sku_inv = fba_status.fetch_inventory()
