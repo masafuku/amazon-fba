@@ -52,8 +52,8 @@ def short_alert(text: str) -> str:
     return text.strip()
 
 
-def sales(conn: sqlite3.Connection, since_iso: str) -> list:
-    """前回以降の注文を商品ごとに。[{asin, qty, price(単価), revenue, profit}](小計の大きい順)"""
+def sales(conn: sqlite3.Connection, since_iso: str, until_iso: str | None = None) -> list:
+    """前回以降(until_iso があればその時刻まで)の注文を商品ごとに。[{asin, qty, price(単価), revenue, profit}](小計の大きい順)"""
     costs = prv._costs(conn)
     actual_fees = {o: f for o, f in conn.execute('SELECT order_id, SUM(amount_usd) FROM sp_financial_events GROUP BY order_id')}
     market = {r[0]: r[1:] for r in conn.execute('SELECT asin, buy_box_usd, referral_fee_usd, fba_fee_usd, other_fee_usd FROM market_prices')}
@@ -61,7 +61,8 @@ def sales(conn: sqlite3.Connection, since_iso: str) -> list:
     for order_id, asin, qty, price, purchase_date in conn.execute(
         '''SELECT oi.order_id, oi.asin, oi.quantity, oi.item_price_usd, o.purchase_date FROM sp_order_items oi
            JOIN sp_orders o ON o.order_id = oi.order_id
-           WHERE o.purchase_date > ? AND UPPER(IFNULL(o.order_status, '')) NOT IN ('CANCELED', 'CANCELLED')''', (since_iso,)
+           WHERE o.purchase_date > ? AND (? IS NULL OR o.purchase_date <= ?)
+             AND UPPER(IFNULL(o.order_status, '')) NOT IN ('CANCELED', 'CANCELLED')''', (since_iso, until_iso, until_iso)
     ).fetchall():
         qty = qty or 1
         if price is None:   # 支払い確定前: 注文した日のうちの出品価格
@@ -222,9 +223,11 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
 
 
 def build_report(since_iso: str | None, evening: bool = False, now: datetime | None = None,
-                 label: str | None = None, line_mode: bool = False) -> tuple[str | None, list]:
+                 label: str | None = None, line_mode: bool = False,
+                 until_iso: str | None = None) -> tuple[str | None, list]:
     """(本文, 今回の要対応)。夜は、売上・動き・在庫の変化・新しい要対応が何も無ければ None(送らない)。
-    label は見出しの時間帯(朝・昼・夜)。省略時は evening から決める。"""
+    label は見出しの時間帯(朝・昼・夜)。省略時は evening から決める。
+    until_iso: 売上をこの時刻(注文日時)までで締める。次回は同じ時刻から数えるので、漏れも重複も出ない。"""
     of.init_ops_tables()
     now = now or datetime.now(timezone.utc)
     since_iso = since_iso or (now - timedelta(days=1)).isoformat()
@@ -232,7 +235,7 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     names = {r['asin']: r['name'] for r in pipeline}
     moved = sl.movements(since_iso, names, include_stock_changes=False)
     with sqlite3.connect(of.DB_PATH) as conn:
-        sold = sales(conn, since_iso)
+        sold = sales(conn, since_iso, until_iso)
         changes = stock_change_lines(conn, since_iso, pipeline, sold)
         prices, price_count = price_lines(conn, names) if not (evening or line_mode) else ([], 0)
         todo, alerts_now = todo_lines(conn, pipeline, price_count, compact=line_mode)
