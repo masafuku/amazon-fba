@@ -2730,6 +2730,57 @@ def record_keyword_used(keyword: str, qualified_count: int = 0) -> None:
         )
 
 
+STRONG_PRIORITY_TIERS = ('S', 'A+', 'A-', 'B+')  # キーワードの成果として数えるランク
+KEYWORD_RECHECK_DAYS = 30        # この日数以内に評価したASINは、キーワード検索で再評価しない
+KEYWORD_STALE_RUNS = 5           # 直近この回数の検索で良い候補(S〜B+)が0なら自動で止める
+
+
+def recently_evaluated_asins(days: int = KEYWORD_RECHECK_DAYS) -> list:
+    """直近days日以内にagent_candidatesへ入ったASIN(経路は問わない)。
+    Product Finderは同じキーワードに毎回同じ上位を返すため、これを除外して
+    新しい商品だけを評価する(2026-12-11、同じ約30件を毎日見直していた問題)。"""
+    init_ops_tables()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            'SELECT DISTINCT asin FROM agent_candidates WHERE asin IS NOT NULL AND created_at >= ?',
+            (cutoff,),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def auto_pause_stale_keyword(keyword: str, runs: int = KEYWORD_STALE_RUNS) -> bool:
+    """そのキーワードの直近runs回のキーワード検索(完了分)で、S〜B+の候補が1件も
+    無ければ、プールのstatusをpausedにする。止めたらTrue。
+    履歴(times_used/total_qualified)は残るので、set_keyword_statusで再開できる。"""
+    init_ops_tables()
+    with sqlite3.connect(DB_PATH) as conn:
+        run_ids = [r[0] for r in conn.execute(
+            """
+            SELECT run_id FROM agent_runs
+            WHERE keyword = ? AND COALESCE(source_type, 'keyword') = 'keyword'
+              AND COALESCE(status, 'completed') = 'completed' AND COALESCE(error, '') = ''
+            ORDER BY started_at DESC LIMIT ?
+            """,
+            (keyword, runs),
+        ).fetchall()]
+        if len(run_ids) < runs:
+            return False
+        placeholders = ','.join('?' * len(run_ids))
+        strong = conn.execute(
+            f"SELECT COUNT(*) FROM agent_candidates WHERE run_id IN ({placeholders}) "
+            f"AND priority_tier IN ({','.join('?' * len(STRONG_PRIORITY_TIERS))})",
+            (*run_ids, *STRONG_PRIORITY_TIERS),
+        ).fetchone()[0]
+        if strong:
+            return False
+        cur = conn.execute(
+            "UPDATE keyword_pool SET status = 'paused' WHERE keyword = ? AND status = 'active'",
+            (keyword,),
+        )
+    return cur.rowcount > 0
+
+
 def set_keyword_status(keyword: str, status: str) -> bool:
     """キーワードプール内の1件のstatusを変更する(active/paused)。
     Amazonの大分類名など「検索語として機能しない」ことが分かったキーワードを
@@ -2806,7 +2857,9 @@ def add_sellers(seller_ids, source: str, seed_asin: str = None, seed_keyword: st
 
 def pick_next_seller() -> tuple[str, int] | tuple[None, None]:
     """次にマイニングするセラーを選ぶ。一度も調べていないものを優先し、
-    次に最後に調べてから時間が経っているものを優先する。
+    次に過去に合格候補を出したセラー(total_qualified>0)、その中で最後に
+    調べてから時間が経っているものを優先する(CEO 2026-12-11: 当たりの出た
+    セラーを優先して再訪する。再訪時は評価済みASINを飛ばして奥へ進む)。
     戻り値: (seller_id, times_mined)。プールが空の場合は (None, None)
     (呼び出し側でスキップする)。times_mined は呼び出し側が「同じセラーを
     何度も調べ済みなら深く掘る」判断(deep re-mine)に使う。
@@ -2817,7 +2870,8 @@ def pick_next_seller() -> tuple[str, int] | tuple[None, None]:
             '''
             SELECT seller_id, times_mined FROM seller_pool
             WHERE status = 'active'
-            ORDER BY times_mined ASC, COALESCE(last_mined_at, '') ASC
+            ORDER BY (times_mined = 0) DESC, (COALESCE(total_qualified, 0) > 0) DESC,
+                     COALESCE(last_mined_at, '') ASC
             LIMIT 1
             '''
         ).fetchone()
@@ -3090,6 +3144,8 @@ _UNSHIPPED_SHIPMENT_STATUSES = frozenset({'WORKING', 'READY_TO_SHIP', 'CANCELLED
 # 入れると、その便だけ見積りを置き換える。
 INTL_SHIPPING_JPY_PER_UNIT_ESTIMATE = 7917 / 90
 IMPORT_DUTY_RATE_ESTIMATE = 0.125
+# 免税事業者は仕入れの消費税を取り戻せないので、原価(台帳は税抜)は税込(×1.1)で数える(CEO 2026-12-06)。関税は税抜の原価に12.5%のまま
+JP_COST_TAX_FACTOR = 1.1
 SHIPMENT_INTL_COSTS_DDL = '''
     CREATE TABLE IF NOT EXISTS shipment_intl_costs (
         shipment_confirmation_id TEXT PRIMARY KEY,
@@ -3220,7 +3276,7 @@ def get_shipment_pnl(usd_to_jpy: float = 150.0) -> list:
             asin = item['asin']
             qty_shipped = item['quantity'] or 0
             total_units_shipped += qty_shipped
-            total_cost_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped
+            total_cost_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped * JP_COST_TAX_FACTOR
             domestic_shipping_usd += (domestic_shipping_for(asin, as_of) / usd_to_jpy) * qty_shipped
             duty_estimate_usd += (landed_cost_for(asin, as_of) / usd_to_jpy) * qty_shipped * IMPORT_DUTY_RATE_ESTIMATE
 
@@ -3666,7 +3722,7 @@ def compute_finance_summary(days: int = 30, usd_to_jpy: float = 150.0) -> dict:
     estimated_fees_usd = sum(estimated_fees_by_order.values())
     fees_usd = sum(fees_by_order.values()) + estimated_fees_usd
     cogs_usd = sum(
-        (cost_by_asin.get(o['asin'], 0) or 0) / usd_to_jpy * (o['quantity'] or 0) for o in orders
+        (cost_by_asin.get(o['asin'], 0) or 0) * JP_COST_TAX_FACTOR / usd_to_jpy * (o['quantity'] or 0) for o in orders
     )
     fixed_cost_period_usd = (monthly_fixed_jpy / usd_to_jpy) * (days / 30.0)
     net_profit_usd = revenue_usd - fees_usd - cogs_usd - fixed_cost_period_usd
@@ -3768,7 +3824,7 @@ def get_per_product_pnl(days: int = 30, usd_to_jpy: float = 150.0) -> list:
     result = []
     for asin, entry in by_asin.items():
         cogs_jpy_per_unit = cost_by_asin.get(asin, 0) or 0
-        cogs_usd = (cogs_jpy_per_unit / usd_to_jpy) * entry['units']
+        cogs_usd = (cogs_jpy_per_unit * JP_COST_TAX_FACTOR / usd_to_jpy) * entry['units']
         net_profit_usd = entry['revenueUsd'] - entry['feesUsd'] - cogs_usd
         result.append({
             'asin': asin,
@@ -3789,7 +3845,36 @@ MIN_IN_STOCK_DAYS = 7  # 在庫があった日数がこれ未満だと販売ペ�
 
 
 def in_stock_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
-    """ASINごとに、since〜today(両端含む)のうちFBAに販売可能在庫があった日数。
+    """ASINごとに、since〜today(両端含む)のうちFBAに販売可能在庫があった日数。区間は in_stock_intervals_by_asin。"""
+    return {asin: sum((end - begin).days + 1 for begin, end in iv)
+            for asin, iv in in_stock_intervals_by_asin(conn, since, today).items()}
+
+
+def buyable_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
+    """ASINごとに、購入可能だった日(ISO日付の集合)。= FBAに販売可能在庫があり(in_stock_intervals_by_asin)、
+    かつ出品が有効だった日。出品の有無は毎日の価格の記録(price_snapshots、2026-11-10から)で見る:
+    記録を取った日に、そのASINの価格付きの行が無ければ出品停止中(サンスターの件で止めた期間など)とみなす。
+    記録の無い日(11/9以前・取り損ねた日)は在庫だけで判断する。売れるペースの分母と分子に使う(CEO 2026-12-07)。"""
+    snap_days = {d for (d,) in conn.execute('SELECT DISTINCT snapshot_on FROM price_snapshots')}
+    listed: dict = {}
+    for d, asin in conn.execute('SELECT snapshot_on, asin FROM price_snapshots WHERE our_price IS NOT NULL'):
+        listed.setdefault(asin, set()).add(d)
+    out = {}
+    for asin, iv in in_stock_intervals_by_asin(conn, since, today).items():
+        days = set()
+        for begin, end in iv:
+            d = begin
+            while d <= end:
+                ds = d.isoformat()
+                if ds not in snap_days or ds in listed.get(asin, ()):
+                    days.add(ds)
+                d += timedelta(days=1)
+        out[asin] = days
+    return out
+
+
+def in_stock_intervals_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
+    """ASINごとに、since〜todayのうちFBAに販売可能在庫があった期間 [(開始日, 終了日)](両端含む、date)。
     在庫切れの期間で割ると販売ペースが低く出る(=在庫日数が長く出る)ので、販売ペースはこの日数で割る。
 
     根拠はstock_ledgerが記録するfba_in_stock/fba_stock_outイベント。ただし:
@@ -3841,9 +3926,8 @@ def in_stock_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> d
                 start = None
         if start is not None:
             intervals.append((start, today_d if current.get(asin) else last_sale.get(asin, today_d)))
-        result[asin] = sum(
-            max((min(end, today_d) - max(begin, since_d)).days + 1, 0) for begin, end in intervals
-        )
+        result[asin] = [(max(begin, since_d), min(end, today_d)) for begin, end in intervals
+                        if min(end, today_d) >= max(begin, since_d)]
     return result
 
 

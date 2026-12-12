@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Set
 from keepa_mcp import analysis
 from keepa_mcp.cached_ops import cached_get_products, cached_lookup_by_code
 from keepa_mcp.keepa_client import KeepaError, get_token_status
-from keepa_mcp.server import enrich_qualified_candidates_with_offer_details
+from keepa_mcp.server import TOKEN_RESERVE, enrich_qualified_candidates_with_offer_details
 from netsea_client import BATCH_SIZE, NetseaError, get_items, get_suppliers
 from ops_finance import (
     DB_PATH,
@@ -49,7 +49,7 @@ from ops_finance import (
 # 「常に約10トークンを残す」方針([[keepa-token-reserve-policy]])を、この
 # NETSEAバッチパイプラインにも適用する。daily_scan.py側は keepa_mcp/server.py の
 # _wait_for_budget() が同じ予備(server.TOKEN_RESERVE)を残す(2026-11-11から)。
-TOKEN_RESERVE = 10
+# 予備の量は keepa_mcp.server.TOKEN_RESERVE が唯一の定義(2026-12-06に40へ)。
 
 
 def fetch_supplier_pool(netsea_token: str) -> List[Dict[str, Any]]:

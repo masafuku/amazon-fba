@@ -45,6 +45,8 @@ LOW_STOCK_UNITS = 10      # 在庫がこれ未満なら値下げしない
 MAX_CUT = 0.10            # 1回の値下げ幅の上限
 NO_SALE_DAYS = 14         # 在庫ありでこの日数売れなければ「売れない」とみなす
 KEEPA_TOKENS_PER_ASIN = 11
+# 競合取得は1商品ずつ(2026-12-06 CEO)。予備を割り込む量を1回あたり11に抑える
+FETCH_BATCH_SIZE = 1
 FETCH_STATE_KEY = 'competitor_fetched_on_jst'
 JST = timezone(timedelta(hours=9))
 ALREADY_FETCHED_EXIT = 10   # fetch --once-per-day で今日の分が取得済みのときの終了コード(検索ループが見る)
@@ -161,10 +163,10 @@ def fetch() -> list:
     asins = sorted(a for a, r in _stock_rows().items() if r['total'] > 0 and not a.startswith('('))
     today = datetime.now(timezone.utc).date().isoformat()
     done = []
-    for i in range(0, len(asins), 3):
-        batch = asins[i:i + 3]
-        # 検索ループと同じく、手動の調査用の予備(TOKEN_RESERVE)は残す
-        while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < KEEPA_TOKENS_PER_ASIN * len(batch) + TOKEN_RESERVE:
+    for i in range(0, len(asins), FETCH_BATCH_SIZE):
+        batch = asins[i:i + FETCH_BATCH_SIZE]
+        # 検索ループと同じく、残高が予備(TOKEN_RESERVE)以上になるまで待ってから取る(必要数は足さない)
+        while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < TOKEN_RESERVE:
             time.sleep(60)
         for p in k.get_products(keepa_settings.keepa_api_key, 'US', asins=batch, offers_limit=20, include_stock=True):
             with sqlite3.connect(of.DB_PATH) as conn:
