@@ -74,7 +74,7 @@ def roi_rows() -> list:
                "cost_usd": None, "profit": None, "roi": None}
         if bb is not None and cost_jpy and referral is not None:
             cost_usd = cost_jpy / pr.EXCHANGE_RATE
-            profit = bb - referral - fba - (other or 0.0) - pr.INTL_SHIPPING_USD - cost_usd * pr.IMPORT_DUTY_RATE - cost_usd
+            profit = bb - referral - fba - (other or 0.0) - pr.INTL_SHIPPING_USD - cost_usd * pr.duty_rate(asin) - cost_usd
             row.update(cost_usd=round(cost_usd, 2), profit=round(profit, 2), roi=round(profit / cost_usd, 3))
         rows.append(row)
     return sorted(rows, key=lambda r: (r["roi"] is None, r["roi"] if r["roi"] is not None else 0))

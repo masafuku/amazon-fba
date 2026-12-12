@@ -78,7 +78,7 @@ def sales(conn: sqlite3.Connection, since_iso: str, until_iso: str | None = None
             bb, referral, fba, other = market.get(asin, (None, None, None, None))
             fees = referral / bb * price + fba + (other or 0.0) if bb and referral is not None and fba is not None else None
         # LINEのまとめ(CEO 2026-11-16): 国際送料は引かず、原価は税込
-        unit = prv.unit_profit(price, {'total': fees}, costs.get(asin), shipping=False, tax_included=True) if fees is not None else None
+        unit = prv.unit_profit(price, {'total': fees}, costs.get(asin), shipping=False, tax_included=True, asin=asin) if fees is not None else None
         item = by_asin.setdefault(asin, {'asin': asin, 'qty': 0, 'revenue': 0.0, 'profit': 0.0, 'prices': set(), 'profit_known': True})
         item['qty'] += qty
         item['revenue'] += price * qty

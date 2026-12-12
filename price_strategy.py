@@ -199,9 +199,9 @@ def propose(fee_fn=None) -> list:
                 continue
             monthly, lay = layers[asin]
             p = decide(min_price, price, lay, monthly, row['total'], row['sold_30d'], row['in_stock_days'],
-                       lambda x: prv.unit_profit(x, fee_fn(asin, x), costs.get(asin)))
-            profit_now = prv.unit_profit(min_price, fee_fn(asin, min_price), costs.get(asin))
-            profit_target = prv.unit_profit(p['target'], fee_fn(asin, p['target']), costs.get(asin)) if p['target'] else None
+                       lambda x: prv.unit_profit(x, fee_fn(asin, x), costs.get(asin), asin=asin))
+            profit_now = prv.unit_profit(min_price, fee_fn(asin, min_price), costs.get(asin), asin=asin)
+            profit_target = prv.unit_profit(p['target'], fee_fn(asin, p['target']), costs.get(asin), asin=asin) if p['target'] else None
             conn.execute(
                 '''INSERT OR REPLACE INTO price_proposals
                    (proposed_on, sku, asin, action, current_min, target, profit_now, profit_target, reason)

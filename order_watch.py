@@ -108,9 +108,10 @@ def fetch_live_fulfillable(sku: str) -> int | None:
 
 
 def stock_text(item: dict, rows: dict | None = None) -> str:
-    """売れた商品の残り在庫を「 → 残り12個（約18日分）」の形で返す。分からないとき・失敗したときは空(通知は止めない)。
-    残り = 販売可能の今の数 + FC受領中。ライブで取れなければ在庫データの数を使い、「残り約」と出す。
-    残り0のときは、輸送中の数を出す(予約注文)。残りが LOW_STOCK_UNITS 以下なら「⚠」を付ける。"""
+    """売れた商品の在庫を「 → 売れる10個（受領中2個）（約18日分）」の形で返す。分からないとき・失敗したときは空(通知は止めない)。
+    売れる = 販売可能の今の数(受領中はまだ売れないので別に「受領中」と出す。CEO 2026-11-24: 受領が止まった分が「残り」に混ざって多く見えた)。
+    ライブで取れなければ在庫データの数を使い、「売れる約」と出す。日数は 販売可能+受領中+輸送中 で数える。
+    売れる数と受領中が0のときは、輸送中の数を出す(予約注文)。売れる数が LOW_STOCK_UNITS 以下なら「⚠」を付ける。"""
     try:
         row = (rows if rows is not None else {r['asin']: r for r in stock_ledger.stock_pipeline()}).get(item.get('ASIN'))
         if not row:
@@ -126,8 +127,10 @@ def stock_text(item: dict, rows: dict | None = None) -> str:
         daily = row['sold_30d'] / row['in_stock_days'] if row.get('in_stock_days') else 0
         cover = f'（約{(transit + left) / daily:.0f}日分）' if daily else ''
         approx = '' if live is not None else '約'
-        mark = '⚠ ' if left <= LOW_STOCK_UNITS else ''
-        return f' → {mark}残り{approx}{left}個{cover}'
+        mark = '⚠ ' if available <= LOW_STOCK_UNITS else ''
+        receiving = row['fc_received_inbound']
+        pending = f'（受領中{receiving}個）' if receiving else ''
+        return f' → {mark}売れる{approx}{available}個{pending}{cover}'
     except Exception:
         return ''
 
@@ -149,7 +152,8 @@ def _profit_text(item: dict, unit_price: float, qty: int) -> str:
     if fees is None:
         return ''
     cost_usd = cost * pr.JP_CONSUMPTION_TAX_FACTOR / pr.EXCHANGE_RATE
-    profit = (unit_price - fees - cost_usd * (1 + pr.IMPORT_DUTY_RATE)) * qty
+    duty_usd = cost / pr.EXCHANGE_RATE * pr.duty_rate(item.get('ASIN'))   # 原産国別、税抜の仕入れ値にかける(CEO 2026-12-12)
+    profit = (unit_price - fees - cost_usd - duty_usd) * qty
     return f' 利益${profit:.2f}'
 
 
