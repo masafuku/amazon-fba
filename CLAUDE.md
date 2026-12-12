@@ -18,6 +18,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 レビュー依頼はスキル `review-request`（予行演習→CEO承認→送信。自動では送らない）。
 **DBはAWSのもの（`/home/ubuntu/work/amazon-fba/keepa-csv-dashboard/keepa_imports.sqlite3`）が唯一の正本で、ローカルのsqliteは古いコピーなので使わない。**
 
+## SD仕入れ先から出品候補を探すとき
+
+「〇〇（SD業者名）で候補を探して」等と言われたら、`.claude/skills/supplier-search/SKILL.md`（スキル `supplier-search`）の手順で進める。
+**SDはTurnstileがあるためログイン済みのChrome必須。KeepaはAPI不使用—製品ビューア（https://keepa.com/#!viewer）にASINを一括投入しCSVエクスポートする（`mcp__claude-in-chrome__*` で自動化済み）。**
+合格基準: ROI ≥ 20%（`ops_finance.py` の `MIN_ROI_PCT` と一致）。合格候補はAWS DBの `agent_candidates` に登録する。
+
 ## 自動価格設定（ダイナミックプライシング）の設定・更新
 
 出品の全SKUを`1293652560402-COMPETITIVE_BUYBOX`ルールに紐付け、最低・最高価格を決める手順は
