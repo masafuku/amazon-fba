@@ -9,7 +9,7 @@ class TestComputeBounds(unittest.TestCase):
     def test_min_price_includes_target_roi(self):
         minimum, _ = pricing_rule.compute_bounds(unit_cost_jpy=300, current_price_usd=9.99)
         cost_usd = 300 * pricing_rule.JP_CONSUMPTION_TAX_FACTOR / 150
-        profit_at_min = minimum * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - cost_usd * 0.125 - cost_usd
+        profit_at_min = minimum * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - 300 / 150 * 0.125 - cost_usd
         self.assertGreaterEqual(profit_at_min / cost_usd, pricing_rule.MIN_ROI - 1e-9)
         self.assertLess(profit_at_min / cost_usd, pricing_rule.MIN_ROI + 0.02)
 
@@ -17,10 +17,10 @@ class TestComputeBounds(unittest.TestCase):
     def test_min_price_is_break_even_when_roi_is_zero(self):
         minimum, maximum = pricing_rule.compute_bounds(unit_cost_jpy=300, current_price_usd=9.99)
         cost_usd = 300 * pricing_rule.JP_CONSUMPTION_TAX_FACTOR / 150
-        profit_at_min = minimum * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - cost_usd * 0.125 - cost_usd
+        profit_at_min = minimum * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - 300 / 150 * 0.125 - cost_usd
         self.assertGreaterEqual(profit_at_min, 0)
         self.assertLess(profit_at_min, 0.02)
-        profit_below = (minimum - 0.05) * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - cost_usd * 0.125 - cost_usd
+        profit_below = (minimum - 0.05) * (1 - 0.15) - 3.5 - pricing_rule.INTL_SHIPPING_USD - 300 / 150 * 0.125 - cost_usd
         self.assertLess(profit_below, 0)
         self.assertEqual(maximum, 19.98)
 
@@ -35,7 +35,7 @@ class TestActualFees(unittest.TestCase):
         fee_fn = lambda price: {"referral": price * 0.15, "fba": 2.52, "other": 0.0}
         minimum, _ = pricing_rule.compute_bounds(326, 7.49, fee_fn)
         cost_usd = 326 * pricing_rule.JP_CONSUMPTION_TAX_FACTOR / 150
-        other = pricing_rule.INTL_SHIPPING_USD + cost_usd * 0.125 + cost_usd
+        other = pricing_rule.INTL_SHIPPING_USD + 326 / 150 * 0.125 + cost_usd   # 関税は税抜の仕入れ値に
         self.assertAlmostEqual(minimum, (2.52 + other) / 0.85, delta=0.011)
         self.assertGreaterEqual(minimum - minimum * 0.15 - 2.52 - other, 0)
 
@@ -163,6 +163,22 @@ class TestEnrollPricingRule(unittest.TestCase):
                 mock.patch.object(client, "_request", return_value={}) as request:
             client.enroll_pricing_rule("S", "RULER", "r", 1, 1, 2, validate_only=False)
         self.assertIsNone(request.call_args[0][1]["mode"])
+
+
+class TestDutyByOrigin(unittest.TestCase):
+    def test_china_made_uses_higher_duty(self):
+        self.assertEqual(pricing_rule.duty_rate("B0F6D8YYPN"), pricing_rule.IMPORT_DUTY_RATE_CN)   # ミニマスコット(中国製)
+        self.assertEqual(pricing_rule.duty_rate("B01NCXA9V8"), pricing_rule.IMPORT_DUTY_RATE)      # 毎日香(日本製)
+
+    @mock.patch.object(pricing_rule, "MIN_ROI", 0.0)
+    def test_break_even_covers_china_duty(self):
+        fee_fn = lambda price: {"referral": round(price * 0.15, 2), "fba": 4.36, "other": 0.0}
+        minimum, _ = pricing_rule.compute_bounds(670, 15.0, fee_fn, import_duty_rate=0.33)
+        cost_usd = 670 * 1.1 / 150
+        profit = minimum - fee_fn(minimum)["referral"] - 4.36 - pricing_rule.INTL_SHIPPING_USD - cost_usd - 670 / 150 * 0.33
+        self.assertGreaterEqual(profit, 0)
+        jp_min, _ = pricing_rule.compute_bounds(670, 15.0, fee_fn, import_duty_rate=0.125)
+        self.assertGreater(minimum, jp_min)
 
 
 if __name__ == "__main__":
