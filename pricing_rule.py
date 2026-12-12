@@ -124,8 +124,10 @@ def list_listings() -> list:
 
 # サンスター文具の知的財産の申し立て(2026-11-17・11-19)で出品を止めた7SKU。価格を付けると出品が復活するので、
 # 自動価格設定の対象から外す(CEO 2026-11-20「異議申し立てはしない。出品は停止のまま」)。再開するときはここから外す。
+# ナイトフォレスト(RJ-HH0F-RQC0)は12/7に再出品→12/9に出品削除したので停止のまま。ピーチベージュ(UE-OV76-X4YC)は2026-12-12にCEO指示で再出品したので外した。
 STOPPED_SKUS = frozenset({
-    "KADOMARU-PRO-1", "8F-QTEQ-C12Z", "UE-OV76-X4YC", "KP-ZVF5-Z7K0", "RJ-HH0F-RQC0", "UKANMURI-718736", "UKANMURI-718767",
+    "KADOMARU-PRO-1", "8F-QTEQ-C12Z", "KP-ZVF5-Z7K0", "UKANMURI-718736", "UKANMURI-718767",
+    "RJ-HH0F-RQC0",
 })
 
 
