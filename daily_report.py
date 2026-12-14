@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import sqlite3
@@ -29,6 +30,8 @@ JST = timezone(timedelta(hours=9))
 ALERTS_STATE_KEY = 'report_alerts_sent'
 PREORDER_STATE_KEY = 'preorder_priced_skus'   # {SKU: ASIN} 納品前で価格を高めにしているもの。戻したら消す
 MAX_PRICE_ITEMS = 2
+# 「FBA在庫と販売」(dashboard_snapshot.py、毎朝8時)の出力。累積の収支はここから読む(ダッシュボードと数字を揃える)
+DASHBOARD_OUT = '/home/ubuntu/dashboard_out'
 
 # alerts() の文にはCLIの使い方(台帳の更新コマンド)が入っているが、LINEでは要らないので外す
 _HINTS = [
@@ -267,6 +270,37 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
     return lines, len(proposals)
 
 
+def cumulative_line(out_dir: str = DASHBOARD_OUT) -> str | None:
+    """累積の収支を2行で(CEO 2026-12-15)。
+    1行目: 売れた分だけ。仕入れ(商品代・税込)に対する利益と利益率、前日との差。利益 = 手取り − 仕入れ − 送料 − 関税で、
+           送料・関税は便の実際の額(実額が来た便は実額)。手数料はAmazonの仕組みで避けられないので書かない。
+    2行目: 発送した便に払った全額(仕入れ+送料+関税)のうち、戻ってきた額(手取り+補填)を棒で。未発送の便は数えない。
+    日付はダッシュボードを作り直した日なので、作り直しが止まっても古い数字だと分かる。"""
+    try:
+        with open(f'{out_dir}/sales_trend.csv', newline='') as f:
+            rows = list(csv.DictReader(f))
+        r = rows[-1]
+        goods, profit = float(r['cum_goods']), float(r['cum_profit_act'])
+        paid, rec = float(r['cum_paid']), float(r['cum_recovered'])
+        qty = int(r['cum_qty'])
+        prev = float(rows[-2]['cum_profit_act']) if len(rows) > 1 and rows[-2].get('cum_profit_act') else None
+        d = datetime.strptime(r['date'], '%Y-%m-%d')
+    except (OSError, IndexError, KeyError, ValueError):
+        return None
+    usd = lambda v: f"{'−' if v < 0 else ''}${abs(v):,.0f}"
+    line = f"累積（{d.month}/{d.day}まで・{qty}個）仕入れ{usd(goods)}に対し利益{usd(profit)}"
+    if goods > 0:
+        line += f"（{profit / goods * 100:.0f}%）"
+    if prev is not None:
+        diff = profit - prev
+        line += f" 前日{'−' if diff < 0 else '+'}${abs(diff):,.0f}"
+    if paid > 0:
+        pct = max(0.0, rec / paid * 100)
+        n = min(10, round(pct / 10))
+        line += f"\n回収 {'■' * n}{'□' * (10 - n)} {pct:.0f}%（{usd(paid)}のうち{usd(rec)}）"
+    return line
+
+
 def build_report(since_iso: str | None, evening: bool = False, now: datetime | None = None,
                  label: str | None = None, line_mode: bool = False,
                  until_iso: str | None = None) -> tuple[str | None, list]:
@@ -290,6 +324,10 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
 
     heading = label or ('夜' if evening else '朝')
     lines = [f"【{heading}のまとめ {now.astimezone(JST):%-m/%-d}】"]
+    if not evening and heading == '朝':
+        cum = cumulative_line()
+        if cum:
+            lines.append(cum)
     lines += sales_lines(sold, names)
     lines += ['', '★やること'] + (todo or ['なし'])
     lines += ['', '在庫の変化'] + (changes or ['・なし'])

@@ -355,12 +355,15 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
     profit = 売れた分だけの利益(手取り − 原価 − 国際送料・関税。1個ずつ)。cash = 便ごとの累計利益(ship_trend)の合計で、
     発送した分の原価・送料を全部引いた「投下コスト込み」。"""
     from dashboard_snapshot import COST_TAX, DUTY_RATE, USD_JPY
-    unit, unit_pre = {}, {}
+    unit, unit_pre, act = {}, {}, {}
     for r in ctx['item_rows']:
         if r['cid']:
             c = (r['cost_jpy'] or 0) / USD_JPY
             unit_pre[(r['n'], r['asin'])] = c * COST_TAX   # 送料前の利益用(国際送料・関税を引かない。AWS側の定義)
             unit[(r['n'], r['asin'])] = c * COST_TAX + ctx['intl_est'] + c * prule.duty_rate(r['asin'])   # ストックの表と同じ見積もり(1個$0.742＋原価の関税、原産国別)
+        if r.get('sent'):
+            # 朝のまとめの累積用(CEO 2026-12-15): 1個あたりの仕入れ(税込)と、便の実際の送料・関税(実額が来た便は実額)
+            act[(r['n'], r['asin'])] = (r['cost_usd'] / r['sent'], r['ship_usd'] / r['sent'])
     day = defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])   # 個数, 売上, 手取り, 利益(送料後), 利益(送料前)
     for a in ctx['alloc']:
         if not a['date']:
@@ -378,7 +381,18 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
     first = min([k for k in day] + [k for v in cash_by.values() for k in v], default=None)
     if not first:
         return []
-    out, cs, cp, cpp = [], 0.0, 0.0, 0.0
+    out, cs, cp, cpp, cn, cq = [], 0.0, 0.0, 0.0, 0.0, 0
+    sold_act = defaultdict(lambda: [0.0, 0.0])   # 日ごとの 仕入れ・利益(売れた分、実際の送料・関税で)
+    for a in ctx['alloc']:
+        if a['date']:
+            g, sh = act.get((a['n'], a['asin']), (0.0, 0.0))
+            x = sold_act[a['date']]
+            x[0] += a['qty'] * g
+            x[1] += a['net'] - a['qty'] * (g + sh)
+    # 支払い = 発送した便の仕入れ+送料+関税(便の最初の実績日から数える)。回収 = cash + 支払い(手取り+補填)
+    paid_of = {s['ship']: (s['cost_usd'] or 0) + (s['intl_usd'] or 0) for s in ctx.get('shipments_out', []) if s.get('profit_now') != ''}
+    ship_from = {k: min(v) for k, v in cash_by.items()}
+    cg = cpa = 0.0
     cur, end = d(first), d(ctx['today'])
     while cur <= end:
         ds = cur.isoformat()
@@ -386,9 +400,15 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
         cs += rev
         cp += pr
         cpp += pre
+        cn += net
+        cq += q
+        g, pa = sold_act.get(ds, (0.0, 0.0))
+        cg, cpa = cg + g, cpa + pa
         cash = sum(v[max(k for k in v if k <= ds)] for v in cash_by.values() if any(k <= ds for k in v))
+        paid = sum(v for k, v in paid_of.items() if ship_from.get(k, '9999') <= ds)
         out.append(dict(date=ds, qty=q, sales=r2(rev), profit=r2(pr), cum_sales=r2(cs), cum_profit=r2(cp), cum_cash=r2(cash),
-                        profit_pre=r2(pre), cum_profit_pre=r2(cpp)))
+                        profit_pre=r2(pre), cum_profit_pre=r2(cpp), cum_qty=cq,
+                        cum_goods=r2(cg), cum_profit_act=r2(cpa), cum_paid=r2(paid), cum_recovered=r2(cash + paid)))
         cur += timedelta(days=1)
     return out
 

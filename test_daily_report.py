@@ -103,3 +103,23 @@ class TestDailyReport(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestCumulativeLine(unittest.TestCase):
+    def test_reads_last_two_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'sales_trend.csv').write_text(
+                'date,cum_qty,cum_goods,cum_profit_act,cum_paid,cum_recovered\n'
+                '2026-12-13,218,441,216.2,2396,1094\n'
+                '2026-12-14,221,449,218.4,2396,1107\n')
+            self.assertEqual(dr.cumulative_line(d),
+                             '累積（12/14まで・221個）仕入れ$449に対し利益$218（49%） 前日+$2\n'
+                             '回収 ■■■■■□□□□□ 46%（$2,396のうち$1,107）')
+
+    def test_old_csv_without_columns(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'sales_trend.csv').write_text('date,cum_sales\n2026-12-14,1928\n')
+            self.assertIsNone(dr.cumulative_line(d))
+
+    def test_missing_file(self):
+        self.assertIsNone(dr.cumulative_line('/nonexistent'))
