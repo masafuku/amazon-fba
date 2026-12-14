@@ -20,6 +20,9 @@ class TestPriceReview(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patch = mock.patch.object(ops_finance, 'DB_PATH', Path(self.tmp.name) / 't.sqlite3')
         self.patch.start()
+        fx = mock.patch('pricing_rule.EXCHANGE_RATE', 150.0)   # 期待値は¥150で計算してある
+        fx.start()
+        self.addCleanup(fx.stop)
         ops_finance.init_ops_tables()
         self.conn = sqlite3.connect(ops_finance.DB_PATH)
         # 原価¥300 → $2.00、関税$0.25

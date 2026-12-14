@@ -22,14 +22,15 @@ import math
 import sys
 import time
 
+import ops_finance as of
 from sp_api import client
 
-EXCHANGE_RATE = 150.0
-REFERRAL_FEE_RATE = 0.15
+EXCHANGE_RATE = of.REPORTING_USD_JPY  # 為替は ops_finance に1か所(CEO 2026-12-14: ¥157)
+REFERRAL_FEE_RATE = 0.15 * client.REFERRAL_FEE_JCT_FACTOR  # 15%+日本の消費税(APIが使えないときの概算)
 FBA_FEE_USD = 3.5
 IMPORT_DUTY_RATE = 0.125  # 日本製など(2026-07-24からの301条: 日本産はMFN込みで合計12.5%)
 # 中国製: MFN+12.5%+2018年301条。第2便(ほぼ中国製で申告)の実額 関税¥14,657÷税抜原価約¥44,700≒33%
-# (TNK請求書202611-2996、商品別の内訳は問い合わせ中)。タイ・ベトナム製はMFN+12.5%だがMFNは未確認のため12.5%のまま。
+# (TNK請求書202611-2996)。商品別の実際の率が分かったものは CN_DUTY_BY_ASIN(下)。タイ・ベトナム製はMFN+12.5%だがMFNは未確認のため12.5%のまま。
 IMPORT_DUTY_RATE_CN = 0.33
 # 原産国はDBに項目がないので、中国製のASINをここで持つ(メモ product-country-of-origin、CEO申告 2026-11-14・12-05)。新商品は追加する
 CN_ASINS = frozenset({
@@ -49,9 +50,24 @@ MIN_ROI = 0.20  # 損益分岐点に原価の20%分の利益を上乗せ(価格�
 MAX_MULTIPLE = 2.0
 
 
+# 中国製のうち、税関の実際の率が分かった商品(CBP 7501 第2便・第3便、TNK 2026-12-14。CEO承認で採用)。
+# 載っていない中国製は IMPORT_DUTY_RATE_CN(33%、未確認の概算)のまま
+CN_DUTY_BY_ASIN = {
+    # プラスチック製品 HS3926: MFN5.3% + 中国追加12.5% + 301条(List4A)7.5% = 25.3%
+    "B0H3N7P4WF": 0.253, "B0G2RBRV24": 0.253, "B0G2RB53SZ": 0.253,          # パタップ
+    "B0C7ZDBZDD": 0.253, "B0C7Z94VS4": 0.253, "B0C7ZDK2WC": 0.253,          # ウカンムリクリップ
+    "B0C7ZC94CQ": 0.253, "B0C7Z9LTGX": 0.253, "B0C7ZBLVKX": 0.253,
+    # 製図用具 HS9017: MFN5.3% + 中国追加12.5% + 301条25% = 42.8%
+    "B0CNKCK41P": 0.428, "B0CNKDLB27": 0.428, "B0CNKDP9WP": 0.428,          # スリム定規
+    "B0CNKCD1Z4": 0.428, "B0CNKD7TNY": 0.428,
+}
+
+
 def duty_rate(asin: str | None) -> float:
-    """原産国別の関税率(原価に対する割合)。"""
-    return IMPORT_DUTY_RATE_CN if asin in CN_ASINS else IMPORT_DUTY_RATE
+    """原産国別の関税率(原価に対する割合)。中国製は実績のある商品だけ商品ごとの率。"""
+    if asin in CN_ASINS:
+        return CN_DUTY_BY_ASIN.get(asin, IMPORT_DUTY_RATE_CN)
+    return IMPORT_DUTY_RATE
 
 
 def _estimated_fees(price: float) -> dict:
@@ -69,7 +85,7 @@ def market_floor(roi_floor: float, break_even: float, buy_box: float | None) -> 
 
 
 def compute_bounds(unit_cost_jpy: float, current_price_usd: float, fee_fn=None, min_roi: float | None = None,
-                   import_duty_rate: float | None = None) -> tuple[float, float]:
+                   import_duty_rate: float | None = None, intl_shipping_usd: float | None = None) -> tuple[float, float]:
     """fee_fn(price) -> {referral, fba, other}。省略時は概算(販売手数料15%・FBA $3.5)。
     手数料は価格に連動する(販売手数料率・FBAの価格帯)ので、価格を動かしながら収束させ、
     最後にその価格で利益が0以上であることを確かめる。min_roi省略時はMIN_ROI。"""
@@ -78,7 +94,8 @@ def compute_bounds(unit_cost_jpy: float, current_price_usd: float, fee_fn=None, 
     roi = MIN_ROI if min_roi is None else min_roi
     duty = IMPORT_DUTY_RATE if import_duty_rate is None else import_duty_rate
     # 関税は税抜の仕入れ値(申告額)にかかる。利益で引く原価は税込
-    other_costs = INTL_SHIPPING_USD + unit_cost_jpy / EXCHANGE_RATE * duty + cost_usd * (1 + roi)
+    intl = INTL_SHIPPING_USD if intl_shipping_usd is None else intl_shipping_usd
+    other_costs = intl + unit_cost_jpy / EXCHANGE_RATE * duty + cost_usd * (1 + roi)
 
     def profit(price: float) -> float:
         fees = fee_fn(price)
@@ -173,6 +190,8 @@ STOPPED_SKUS = frozenset({
 def main() -> None:
     parser = argparse.ArgumentParser(description="全SKUを自動価格設定ルールに紐付ける")
     parser.add_argument("--costs", required=True, help="{asin: 1個あたり原価(円)}のJSON")
+    parser.add_argument("--shipping", help="{asin: 1個あたり国際送料(USD)}のJSON(AWSの unit_shipping.py --json。便の実額を重さで按分)。"
+                                               "無い商品・省略時は一律の INTL_SHIPPING_USD")
     parser.add_argument("--rule-id", help="省略時は利用可能なルールが1つならそれを使う")
     parser.add_argument("--apply", action="store_true", help="実際に反映する(省略時は検証のみ)")
     parser.add_argument("--skip-sku", action="append", default=[], help="対象外にするSKU(最低価格を手で固定中のもの)。複数回指定可")
@@ -184,6 +203,10 @@ def main() -> None:
 
     with open(args.costs, encoding="utf-8") as f:
         costs = json.load(f)
+    shipping = {}
+    if args.shipping:
+        with open(args.shipping, encoding="utf-8") as f:
+            shipping = json.load(f)
     rule_id = args.rule_id
     listings = list_listings()
     if not rule_id:
@@ -215,7 +238,8 @@ def main() -> None:
             duty = duty_rate(asin)
             if asin not in floors:
                 fee_fn = make_fee_fn(asin)
-                break_even, _ = compute_bounds(cost, l["price"], fee_fn, min_roi=0.0, import_duty_rate=duty)
+                break_even, _ = compute_bounds(cost, l["price"], fee_fn, min_roi=0.0, import_duty_rate=duty,
+                                               intl_shipping_usd=shipping.get(asin))
                 time.sleep(2.2)
                 buy_box = client.get_buy_box_price(asin)
                 floors[asin] = (break_even, buy_box)
@@ -230,7 +254,8 @@ def main() -> None:
                     continue
                 if args.keep_max and existing is not None:
                     maximum = max(existing, minimum)
-            fee_note = (f"BB${buy_box:.2f}" if buy_box else "BBなし") + f" 関税{duty:.1%}"
+            ship = shipping.get(asin, INTL_SHIPPING_USD)
+            fee_note = (f"BB${buy_box:.2f}" if buy_box else "BBなし") + f" 関税{duty:.1%} 送料${ship:.2f}"
         except client.SpApiError as exc:
             sys.exit(f"{label}: 価格・手数料の取得に失敗したため中止します: {str(exc)[:120]}")
         if minimum > l["price"]:

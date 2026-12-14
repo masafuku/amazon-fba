@@ -19,6 +19,9 @@ class TestDailyReport(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patch = mock.patch.object(ops_finance, 'DB_PATH', Path(self.tmp.name) / 't.sqlite3')
         self.patch.start()
+        fx = mock.patch('pricing_rule.EXCHANGE_RATE', 150.0)   # 期待値は¥150で計算してある
+        fx.start()
+        self.addCleanup(fx.stop)
         ops_finance.init_ops_tables()
         c = self.conn = sqlite3.connect(ops_finance.DB_PATH)
         # パタップ ブルー: 原価¥150($1.00)、相場$7.00で手数料 紹介料$1.05+FBA$3.00
@@ -48,8 +51,10 @@ class TestDailyReport(unittest.TestCase):
         # 国際送料は引かず、原価は税込(CEO 2026-11-16): 6.99 - (1.05/7*6.99 + 3.00) - 1.10*0.125 - 1.10 = 1.70 / 個
         self.assertAlmostEqual(item['profit'], 2 * 1.70, places=1)
         lines = dr.sales_lines([item], {'A1': '【ナカバヤシ】パタップ ブルー'})
-        self.assertTrue(lines[0].startswith('売上: 2個 $13.98 / 利益 $3.4'))
-        self.assertIn('パタップ ブルー  $6.99×2 = $13.98', lines[1])
+        # 送料は便に入っていないので一律の見積り($0.742/個)。送料後 = 3.44 - 1.48
+        self.assertEqual(lines[0], '売上 2個 $13.98 → 利益$3.44(送料後$1.96)')
+        # 手取り 2*(6.99 - 1.05/7*6.99 - 3.00) = 5.88、仕入れ 150*1.1*2 = ¥330、関税 1.00*0.125*2 = .25
+        self.assertEqual(lines[1], '・パタップ ブルー $6.99×2 手取$5.88 仕入¥330 関税.25 送料1.48 → $3.44($1.96)')
         self.assertNotIn('見込み', '\n'.join(lines))
 
     def test_report_sections_and_new_marks(self):

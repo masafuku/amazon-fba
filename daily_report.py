@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """LINEのまとめ(朝・夜)の本文。要点だけを短く(CEO 2026-11-11「長くて見る気がしない」)。
 
-- 売上: 前回のまとめ以降の注文を、商品ごとに「単価×個数＝小計 / 利益」。Amazonが金額を返さない支払い確定前の
+- 売上: 前回のまとめ以降の注文を、商品ごとに「単価 手取り 仕入れ 関税 送料 → 利益(送料後)」(CEO 2026-12-14)。Amazonが金額を返さない支払い確定前の
   注文は、注文した日のうちの出品価格(price_snapshots)で、手数料は確定していなければ相場の手数料率で計算する
   (ops_finance._estimated_fees_by_order と同じ考え方)。見込みである旨は書かない(CEO)。
 - ★やること: 対応が必要なものをすべて、急ぎの順に1行ずつ。前回のまとめに無かったものに「新」。
@@ -77,33 +77,78 @@ def sales(conn: sqlite3.Connection, since_iso: str, until_iso: str | None = None
         else:
             bb, referral, fba, other = market.get(asin, (None, None, None, None))
             fees = referral / bb * price + fba + (other or 0.0) if bb and referral is not None and fba is not None else None
-        # LINEのまとめ(CEO 2026-11-16): 国際送料は引かず、原価は税込
+        # LINEのまとめ(CEO 2026-11-16): 利益は国際送料を引かず、原価は税込。送料は別に出し、送料後の利益も添える(CEO 2026-12-14)
         unit = prv.unit_profit(price, {'total': fees}, costs.get(asin), shipping=False, tax_included=True, asin=asin) if fees is not None else None
-        item = by_asin.setdefault(asin, {'asin': asin, 'qty': 0, 'revenue': 0.0, 'profit': 0.0, 'prices': set(), 'profit_known': True})
+        item = by_asin.setdefault(asin, {'asin': asin, 'qty': 0, 'revenue': 0.0, 'profit': 0.0, 'prices': set(), 'profit_known': True,
+                                         'net': 0.0, 'net_known': True, 'cost_jpy': 0.0, 'duty': 0.0, 'ship': 0.0})
         item['qty'] += qty
         item['revenue'] += price * qty
         item['prices'].add(round(price, 2))
+        if fees is None:
+            item['net_known'] = False
+        else:
+            item['net'] += (price - fees) * qty
         if unit is None:
             item['profit_known'] = False
         else:
             item['profit'] += unit * qty
+            cost = costs.get(asin)
+            item['cost_jpy'] += cost * prv.pr.JP_CONSUMPTION_TAX_FACTOR * qty
+            item['duty'] += cost / prv.pr.EXCHANGE_RATE * prv.pr.duty_rate(asin) * qty
+            item['ship'] += _shipping_usd(conn, asin, purchase_date) * qty
     return sorted(by_asin.values(), key=lambda r: -r['revenue'])
+
+
+_SHIP_TABLE: dict | None = None
+
+
+def _shipping_usd(conn: sqlite3.Connection, asin: str, purchase_date: str | None = None) -> float:
+    """1個あたりの国際送料(便の実額を重さで按分、unit_shipping)。古い便から売れるとみなし、この注文より前に
+    売れた個数で、どの便の在庫かを決める(CEO 2026-12-14)。取れなければ一律の見積り。"""
+    global _SHIP_TABLE
+    import unit_shipping
+    if _SHIP_TABLE is None:
+        try:
+            _SHIP_TABLE = unit_shipping.shipment_rates(conn)
+        except Exception:   # noqa: BLE001  送料が出せなくても、まとめは送る
+            _SHIP_TABLE = {}
+    try:
+        return unit_shipping.shipping_for(conn, asin, _SHIP_TABLE, unit_shipping.sold_before(conn, asin, purchase_date))
+    except Exception:   # noqa: BLE001
+        return of.INTL_SHIPPING_PER_UNIT_USD
 
 
 def _money(v: float) -> str:
     return f"${v:,.2f}"
 
 
+def _cents(v: float) -> str:
+    """関税・送料の短い書き方: 1ドル未満は「.63」、それ以上は「1.42」。"""
+    text = f"{v:.2f}"
+    return text[1:] if text.startswith('0.') else text
+
+
 def sales_lines(items: list, names: dict) -> list:
+    """「売上 3個 $71.75 → 利益$39.29(送料後$37.07)」と、商品ごとに
+    「・はさみ $52.78 手取$40.06 仕入¥832 関税.63 送料.74 → $33.88($33.14)」(括弧は送料後。CEO 2026-12-14)。"""
     if not items:
         return ['売上: なし']
     total = sum(i['revenue'] for i in items)
-    profit = sum(i['profit'] for i in items if i['profit_known'])
-    lines = [f"売上: {sum(i['qty'] for i in items)}個 {_money(total)} / 利益 {_money(profit)}"]
+    known = [i for i in items if i['profit_known']]
+    profit = sum(i['profit'] for i in known)
+    after = profit - sum(i['ship'] for i in known)
+    lines = [f"売上 {sum(i['qty'] for i in items)}個 {_money(total)} → 利益{_money(profit)}(送料後{_money(after)})"]
     for i in items[:5]:
         price = f"{_money(min(i['prices']))}" if len(i['prices']) == 1 else f"{_money(min(i['prices']))}〜{_money(max(i['prices']))}"
-        profit_text = f" / 利益 {_money(i['profit'])}" if i['profit_known'] else ' / 利益 -(原価なし)'
-        lines.append(f"・{display_name(names.get(i['asin']))}  {price}×{i['qty']} = {_money(i['revenue'])}{profit_text}")
+        if i['qty'] > 1:
+            price += f"×{i['qty']}"
+        net = f" 手取{_money(i['net'])}" if i['net_known'] else ''
+        if i['profit_known']:
+            detail = (f"{net} 仕入¥{i['cost_jpy']:,.0f} 関税{_cents(i['duty'])} 送料{_cents(i['ship'])}"
+                      f" → {_money(i['profit'])}({_money(i['profit'] - i['ship'])})")
+        else:
+            detail = f"{net} → 利益-(原価なし)"
+        lines.append(f"・{display_name(names.get(i['asin']))} {price}{detail}")
     if len(items) > 5:
         rest = items[5:]
         lines.append(f"・ほか{len(rest)}品 {_money(sum(i['revenue'] for i in rest))}")

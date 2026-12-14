@@ -42,7 +42,7 @@ from sp_api import client as sp
 from sp_api.config import settings
 
 JST = timezone(timedelta(hours=9))
-USD_JPY = 150.0
+USD_JPY = of.REPORTING_USD_JPY  # 為替(CEO 2026-12-14: ¥157)。ops_finance に1か所
 DUTY_RATE = 0.125
 # 仕入れ原価は消費税込(×1.1)で数える(CEO 2026-12-06、月次レポートと同じ)。関税は税抜の原価に12.5%のまま。値は ops_finance と共通
 COST_TAX = of.JP_COST_TAX_FACTOR
@@ -814,7 +814,7 @@ def main():
     for name in ('ship_trend', 'price_trend', 'plans'):   # 送料前の版。artifact(送料後)は読まない。AWSの画面用
         write_csv(out / f'{name}_pre.csv', trend_pre[name])
     import dashboard_monthly   # 月次レポート用の表(同じ計算から作る。CEO 2026-12-06)
-    for name, rows in dashboard_monthly.build_all(ctx, stock, USD_JPY, COST_TAX, DUTY_RATE).items():
+    for name, rows in dashboard_monthly.build_all(ctx, stock, USD_JPY, COST_TAX, pr.duty_rate).items():
         if rows:
             write_csv(out / f'{name}.csv', rows)
     write_embeds(out)

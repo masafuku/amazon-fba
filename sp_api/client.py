@@ -28,6 +28,10 @@ LWA_TOKEN_URL = "https://api.amazon.com/auth/o2/token"
 # Refresh the access token a bit before Amazon's stated 1-hour expiry so a
 # long-running sync cycle never gets caught with a stale token mid-call.
 _TOKEN_REFRESH_MARGIN_SECONDS = 60
+# 日本に拠点がある出品者は、販売手数料に日本の消費税10%が上乗せされる(FBA手数料は国外の役務なので対象外)。
+# Product Fees APIの見積りには入っていないので、ここで足す。2026-12-14、過去の決済135個で照合:
+# 実際の販売手数料$185.39 / 見積り15%で$168.33 / ×1.1で$185.16(全15商品で一致)。
+REFERRAL_FEE_JCT_FACTOR = 1.1
 
 _access_token: Optional[str] = None
 _access_token_expires_at: float = 0.0
@@ -336,7 +340,8 @@ def search_listings_items(next_token: Optional[str] = None, page_size: int = 20)
 
 def get_fees_estimate(asin: str, price_usd: float) -> Dict[str, float]:
     """Product Fees API: getMyFeesEstimateForASIN - 指定価格でFBA出品したときの手数料見積もり(USD)。
-    返り値: {referral, fba, total}。他の費目(クロージング料等)は other に入る。"""
+    返り値: {referral, fba, total}。他の費目(クロージング料等)は other に入る。
+    referral と total は、日本の消費税(販売手数料の10%)を足した実際の請求額。"""
     body = {"FeesEstimateRequest": {
         "MarketplaceId": settings.marketplace_id,
         "IsAmazonFulfilled": True,
@@ -356,7 +361,9 @@ def get_fees_estimate(asin: str, price_usd: float) -> Dict[str, float]:
     amounts = {d["FeeType"]: float(d["FeeAmount"]["Amount"]) for d in estimate["FeesEstimate"]["FeeDetailList"]}
     total = float(estimate["FeesEstimate"]["TotalFeesEstimate"]["Amount"])
     referral, fba = amounts.get("ReferralFee", 0.0), amounts.get("FBAFees", 0.0)
-    return {"referral": referral, "fba": fba, "total": total, "other": round(total - referral - fba, 4)}
+    other = round(total - referral - fba, 4)
+    referral = round(referral * REFERRAL_FEE_JCT_FACTOR, 4)   # 消費税込み(実際の請求額)
+    return {"referral": referral, "fba": fba, "total": round(referral + fba + other, 4), "other": other}
 
 
 def convert_to_fba(sku: str, product_type: str, validate_only: bool = True) -> Dict[str, Any]:

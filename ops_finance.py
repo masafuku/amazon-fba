@@ -644,6 +644,10 @@ _SHIPPING_COST_SCALE_FACTOR = _FORWARDER_QUOTE_COST_JPY / _EMS_RATE_AT_QUOTE_WEI
 # 通常関税（12.5％）が定義」)。商品のHSコード次第で実際の税率は変わりうるため
 # あくまで概算値。
 DEFAULT_IMPORT_DUTY_RATE = 0.125
+# 売れた商品・便の利益をドルで見るときの為替(円/ドル)。通知・まとめ・ダッシュボード・価格設定ツールはこれを使う。
+# CEO 2026-12-14: ¥150→¥157(米国税関の10〜11月の換算¥157.6より少し控えめ)。仕入れ候補の評価(Tier・ROI)は
+# 控えめに¥150のまま(calc_unit_profit の exchange_rate、config の USD_TO_JPY)。
+REPORTING_USD_JPY = 157.0
 # 国際送料(TNK経由・FedEx)。CEO 2026-11-15: $5前後の安い商品が送料抜きでS判定になっていたため、自動判定(Tier)にも
 # 送料を入れる(9/22・9/27の「送料0円」は見積もりが妥当でなかったため。今は第1便の実額がある)。
 # FedExは箱の実重量と容積重量(縦×横×高さcm÷5000)の大きいほうで請求され、第2・3便は容積で請求された
@@ -658,7 +662,7 @@ INTL_SHIP_RATE_JPY_PER_KG = 1100
 INTL_SHIP_PACKING_FACTOR = 1.2
 INTL_SHIP_VOLUMETRIC_DIVISOR = 5000
 # 重さも寸法も分からない商品の一律額: 第1便の実額 ¥10,017 ÷ 90個 ÷ ¥150 (pricing_rule.INTL_SHIPPING_USD と同じ)
-INTL_SHIPPING_PER_UNIT_USD = round(10017 / 90 / 150.0, 3)
+INTL_SHIPPING_PER_UNIT_USD = round(10017 / 90 / 150.0, 3)   # 仕入れ候補の評価にも使うので¥150のまま
 
 
 def estimate_intl_shipping_usd(weight_kg: float | None, dims_cm=None, exchange_rate: float = 150.0,
@@ -3157,7 +3161,7 @@ SHIPMENT_INTL_COSTS_DDL = '''
 '''
 
 
-def get_shipment_pnl(usd_to_jpy: float = 150.0) -> list:
+def get_shipment_pnl(usd_to_jpy: float = REPORTING_USD_JPY) -> list:
     """FBA納品便(sp_inbound_shipments)ごとのP&L概算。発送済みの便だけが対象
     (作成中・発送前・取消の納品プランは、原価も売上の割り当ても含めない)。
 
@@ -3655,7 +3659,7 @@ def _estimated_fees_by_order(conn, since: str, actual_order_ids) -> dict:
     return estimated
 
 
-def compute_finance_summary(days: int = 30, usd_to_jpy: float = 150.0) -> dict:
+def compute_finance_summary(days: int = 30, usd_to_jpy: float = REPORTING_USD_JPY) -> dict:
     """収支ページ用の集計。売上(sp_orders)・COGS(jp_purchase_records、ASINごと
     直近仕入単価)・実手数料(sp_financial_events)・固定費(fixed_costs月額)・
     純利益・固定費カバー率を返す。SP-API/Gmail未設定でsp_orders等が空でも
@@ -3755,7 +3759,7 @@ def compute_finance_summary(days: int = 30, usd_to_jpy: float = 150.0) -> dict:
     }
 
 
-def get_per_product_pnl(days: int = 30, usd_to_jpy: float = 150.0) -> list:
+def get_per_product_pnl(days: int = 30, usd_to_jpy: float = REPORTING_USD_JPY) -> list:
     """商品(ASIN)ごとのP&L。sp_order_items(数量・売上)、sp_financial_events(手数料、
     order_id経由でASINへ配賦)、jp_purchase_records(原価)をASIN単位に集計して返す。
     1注文に複数ASINが含まれる場合、その注文の手数料合計を数量按分でASINごとに配る

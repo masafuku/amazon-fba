@@ -799,7 +799,7 @@ COST_TYPES = {
     'domestic': '国内送料(自宅→TNK)',
     'other': 'その他',
 }
-USD_JPY = 150.0  # 便の費用の合計をドルで見るときの換算(pricing_rule.EXCHANGE_RATEと同じ)
+USD_JPY = of.REPORTING_USD_JPY  # 為替(CEO 2026-12-14: ¥157)。ops_finance に1か所
 
 
 def record_shipment_cost(confirmation_id: str, cost_type: str, amount: float, currency: str = 'USD', note: str = '') -> None:
