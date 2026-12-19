@@ -39,6 +39,7 @@ CN_ASINS = frozenset({
     "B0C1JBKCPD", "B0F6D93HL4", "B0F6D8YYPN", "B0F6D759XY", "B0F6D9HLMM",   # サンリオ ミニマスコットホルダー
     "B0DPBVGNXP", "B0DPBV36YQ",                                             # サンリオ カバー付ステンレスボトル
     "B0F4MCJ61J", "B085BRW4KH",                                             # サンリオ 前髪クリップ
+    "B0GFW2CQGD",                                                           # サンリオ ポチャッコ 顔型メガネケース(SD商品ページ「生産地:中国」、2026-12-19。率は未確認なので33%の概算)
     "B0H3N7P4WF", "B0G2RBRV24", "B0G2RB53SZ",                               # ナカバヤシ パタップ
     "B0C7ZDBZDD", "B0C7Z94VS4", "B0C7ZDK2WC", "B0C7ZC94CQ", "B0C7Z9LTGX", "B0C7ZBLVKX",  # ウカンムリクリップ
 })

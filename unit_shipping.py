@@ -28,11 +28,16 @@ _TO_CM = {'inches': 2.54, 'centimeters': 1.0, 'millimeters': 0.1}
 _TO_KG = {'pounds': 0.45359237, 'kilograms': 1.0, 'grams': 0.001, 'ounces': 0.028349523}
 
 
+def _volumetric(dims_cm) -> float | None:
+    """容積重量(縦×横×高さ÷5000)。寸法が無いか壊れていればNone。"""
+    if dims_cm and len(dims_cm) == 3 and all(d and d >= MIN_DIM_CM for d in dims_cm):
+        return dims_cm[0] * dims_cm[1] * dims_cm[2] / of.INTL_SHIP_VOLUMETRIC_DIVISOR
+    return None
+
+
 def _billable(weight_kg, dims_cm) -> float | None:
     """FedExの請求重量の考え方: 重さと容積重量(縦×横×高さ÷5000)の大きいほう。"""
-    vol_kg = None
-    if dims_cm and len(dims_cm) == 3 and all(d and d >= MIN_DIM_CM for d in dims_cm):
-        vol_kg = dims_cm[0] * dims_cm[1] * dims_cm[2] / of.INTL_SHIP_VOLUMETRIC_DIVISOR
+    vol_kg = _volumetric(dims_cm)
     if not weight_kg and vol_kg is None:
         return None
     return max(weight_kg or 0.0, vol_kg or 0.0)
@@ -60,18 +65,29 @@ def _catalog_dims(asin: str) -> dict:
     return {}
 
 
-def billable_kg(conn: sqlite3.Connection, asin: str, cache: dict, fetch: bool = True) -> float | None:
+def item_kg(conn: sqlite3.Connection, asin: str, cache: dict, fetch: bool = True) -> tuple[float | None, float | None]:
+    """(実際の重さkg, 容積重量kg)。仕入れ候補のデータを使い、重さか寸法が抜けていればAmazonのカタログで補う
+    (CEO 2026-12-15: パタップ イエローは候補データに寸法が無く、ブルーと同じ箱なのに送料が軽く出ていた)。"""
     row = conn.execute('SELECT data_json FROM agent_candidates WHERE asin = ? AND data_json IS NOT NULL '
                        'ORDER BY created_at DESC LIMIT 1', (asin,)).fetchone()
     data = json.loads(row[0]) if row and row[0] else {}
-    b = _billable(data.get('weight_kg') or data.get('weight_kg_sp_api'), data.get('dims_cm'))
-    if b is not None:
-        return b
-    if asin not in cache and fetch:
-        cache[asin] = _catalog_dims(asin)
-        time.sleep(0.5)
-    c = cache.get(asin) or {}
-    return _billable(c.get('weight_kg'), c.get('dims_cm'))
+    w = data.get('weight_kg') or data.get('weight_kg_sp_api')
+    v = _volumetric(data.get('dims_cm'))
+    if w is None or v is None:
+        if asin not in cache and fetch:
+            cache[asin] = _catalog_dims(asin)
+            time.sleep(0.5)
+        c = cache.get(asin) or {}
+        w = w or c.get('weight_kg')
+        v = v if v is not None else _volumetric(c.get('dims_cm'))
+    return w, v
+
+
+def billable_kg(conn: sqlite3.Connection, asin: str, cache: dict, fetch: bool = True) -> float | None:
+    w, v = item_kg(conn, asin, cache, fetch)
+    if not w and v is None:
+        return None
+    return max(w or 0.0, v or 0.0)
 
 
 def _load_cache() -> dict:
@@ -81,9 +97,31 @@ def _load_cache() -> dict:
         return {}
 
 
+# 容積で料金が決まった便の按分(CEO 2026-12-15): 商品の箱は直方体ではなく、緩衝材なしで詰めて送るので、
+# カタログの外寸から出した容積重量を3割減で見る(第2・3便で「実重量と容積×0.7の大きいほう」の合計が箱の実重量と一致)。
+# 直方体の箱に入った商品は外寸のまま。
+PACKED_VOLUME_FACTOR = 0.7
+BOXED_ASINS = {
+    'B0DPBVGNXP',  # サンリオ カバー付ステンレスボトル クロミ(箱入り)
+    'B0DPBV36YQ',  # サンリオ カバー付ステンレスボトル ポチャッコ(箱入り)
+    'B0D1KVCBZV',  # サンリオ B6リングノート キティ
+    'B0D1KVCMQ1',  # サンリオ B6リングノート シナモロール
+    'B076V61X3J',  # コクヨ ソフトリング 方眼ドット
+    'B0012O7K8I',  # コクヨ キャンパス ルーズリーフ B5
+    'B01NCXA9V8',  # 日本香堂 毎日香 小型 バラ(箱入り)
+}
+
+
+def packed_volume_factor(asin: str) -> float:
+    return 1.0 if asin in BOXED_ASINS else PACKED_VOLUME_FACTOR
+
+
 def shipment_rates(conn: sqlite3.Connection | None = None, ships: list | None = None, fetch: bool = True) -> dict:
     """{ASIN: [(便の確認番号, 売れる個数(送った数−紛失), 1個あたりの国際送料USD), ...]}(古い便から順)。
-    便の国際送料(実額か見積り)を、その便の商品に「請求重量 × 個数」で按分する。送料の分からない便は入れない。"""
+    便の国際送料(実額か見積り)を、その便の商品に「重さ × 個数」で按分する。送料の分からない便は入れない。
+    使う重さは便の箱で決める(CEO 2026-12-15): 箱の料金が実重量で決まった便(実重量 ≥ 容積重量)は商品の実際の重さ、
+    容積重量で決まった便は、商品ごとに実重量と「容積重量×0.7(箱入りは×1)」の大きいほう(CEO 2026-12-15)。
+    箱の重さが分からない便は、商品ごとに大きいほう。"""
     own = conn is None
     conn = conn or sqlite3.connect(of.DB_PATH)
     try:
@@ -93,6 +131,11 @@ def shipment_rates(conn: sqlite3.Connection | None = None, ships: list | None = 
         for ref, detail in conn.execute("SELECT ref, detail FROM ops_events WHERE event_type = 'fba_lost'"):
             x = json.loads(detail or '{}')
             lost[(ref, x.get('asin'))] += x.get('qty') or 0
+        box = {}
+        for ref, detail in conn.execute("SELECT ref, detail FROM ops_events WHERE event_type = 'tnk_shipped'"):
+            x = json.loads(detail or '{}')
+            if x.get('actualKg') and x.get('volumetricKg'):
+                box[ref] = 'weight' if x['actualKg'] >= x['volumetricKg'] else 'volume'
         cache = _load_cache()
         before = dict(cache)
         rates = defaultdict(list)
@@ -104,12 +147,21 @@ def shipment_rates(conn: sqlite3.Connection | None = None, ships: list | None = 
                     qty[it['asin']] += it['quantity']
             if cost <= 0 or not qty:
                 continue
-            b = {a: billable_kg(conn, a, cache, fetch) for a in qty}
+            cid = s.get('shipmentConfirmationId')
+            basis = box.get(cid)
+            b = {}
+            for a in qty:
+                w, v = item_kg(conn, a, cache, fetch)
+                if basis == 'weight':
+                    b[a] = w or v
+                elif basis == 'volume':
+                    b[a] = max(w or 0.0, (v or 0.0) * packed_volume_factor(a)) or None
+                else:
+                    b[a] = max(w or 0.0, v or 0.0) or None
             known = [v for v in b.values() if v]
             fill = statistics.median(known) if known else 1.0
             b = {a: v or fill for a, v in b.items()}
             total = sum(b[a] * q for a, q in qty.items())
-            cid = s.get('shipmentConfirmationId')
             for a, q in qty.items():
                 rates[a].append((cid, max(q - lost[(cid, a)], 0), round(cost * b[a] / total, 4)))
         if cache != before:
