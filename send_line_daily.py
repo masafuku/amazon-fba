@@ -35,6 +35,16 @@ def main() -> None:
             sp_api_sync.run_once()
         except Exception as exc:  # 同期に失敗してもまとめは送る(締めは最後に成功した同期の時刻になる)
             print(f'[WARN] 送信前の同期に失敗しました: {exc}')
+        # 累積の行(daily_report.cumulative_line)はダッシュボードの表(sales_trend.csv)から読む。表は8時台に作るので、
+        # その後この同期で入った注文が累積に入らず、売上の欄と「前日+$」が食い違っていた(12/18: 6個売れて+$1)。
+        # 同期の直後に作り直して、売上の欄と同じ注文で累積を出す。失敗しても前の表のまま送る。
+        import subprocess
+        import sys
+        try:
+            subprocess.run([sys.executable, 'dashboard_snapshot.py'], check=True, timeout=600,
+                           stdout=subprocess.DEVNULL)
+        except Exception as exc:  # noqa: BLE001
+            print(f'[WARN] ダッシュボードの表の作り直しに失敗しました: {exc}')
     synced = of.get_sp_sync_state().get('ordersSyncedAt')
     cutoff_dt = (datetime.strptime(synced, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
                  if synced else datetime.now(timezone.utc)) - timedelta(minutes=5)

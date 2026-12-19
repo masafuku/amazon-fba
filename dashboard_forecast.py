@@ -80,8 +80,10 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
     conn = sqlite3.connect(of.DB_PATH)
     our_by_day, bb_by_day = defaultdict(dict), defaultdict(dict)   # ASIN -> {日付: 価格}
     try:
-        for asin, sku, day, our, bbv in conn.execute(
-                'SELECT asin, sku, snapshot_on, our_price, buy_box_usd FROM price_snapshots ORDER BY snapshot_on'):
+        from daily_report import effective_price
+        for asin, sku, day, our, bbv, low in conn.execute(
+                'SELECT asin, sku, snapshot_on, our_price, buy_box_usd, min_price FROM price_snapshots ORDER BY snapshot_on'):
+            our = effective_price(our, low, bbv)   # 自動価格設定で実際に出ていた価格(出品の価格のままではない)
             main_sku, _ = ctx['price_of'](asin)
             if our is not None and (sku == main_sku or day not in our_by_day[asin]):
                 our_by_day[asin][day] = ctx['capped'](sku, our)

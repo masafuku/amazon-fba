@@ -55,6 +55,15 @@ def short_alert(text: str) -> str:
     return text.strip()
 
 
+def effective_price(our: float | None, min_price: float | None, buy_box: float | None) -> float | None:
+    """自動価格設定(カートに合わせるルール)で実際に出ている価格の見込み。出品の価格(our_price)は手で入れた値のままで、
+    ルールが最低価格までカートに合わせて下げた額とは違う(パタップ クリアブルー: 出品$6.79・実際$6.49、2026-12-18)。
+    カート価格を最低価格で下支えし、出品の価格を上限にする。ルール外(最低価格なし)やカート不明なら出品の価格。"""
+    if our is None or min_price is None or not buy_box:
+        return our
+    return min(our, max(min_price, buy_box))
+
+
 def sales(conn: sqlite3.Connection, since_iso: str, until_iso: str | None = None) -> list:
     """前回以降(until_iso があればその時刻まで)の注文を商品ごとに。[{asin, qty, price(単価), revenue, profit}](小計の大きい順)"""
     costs = prv._costs(conn)
@@ -70,9 +79,9 @@ def sales(conn: sqlite3.Connection, since_iso: str, until_iso: str | None = None
         qty = qty or 1
         if price is None:   # 支払い確定前: 注文した日のうちの出品価格
             row = conn.execute(
-                '''SELECT our_price FROM price_snapshots WHERE asin = ? AND snapshot_on <= ? AND our_price IS NOT NULL
-                   ORDER BY snapshot_on DESC LIMIT 1''', (asin, (purchase_date or '')[:10])).fetchone()
-            price = row[0] if row else (market.get(asin) or [None])[0]
+                '''SELECT our_price, min_price, buy_box_usd FROM price_snapshots WHERE asin = ? AND snapshot_on <= ?
+                   AND our_price IS NOT NULL ORDER BY snapshot_on DESC LIMIT 1''', (asin, (purchase_date or '')[:10])).fetchone()
+            price = effective_price(*row) if row else (market.get(asin) or [None])[0]
         if price is None:
             continue
         if order_id in actual_fees:
@@ -171,16 +180,23 @@ def _on_order(row: dict) -> int:
     return row['awaiting_supplier'] + row['domestic_transit'] + _in_transit(row)
 
 
-def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list, sold: list) -> list:
-    """変化があった商品だけ「起きたこと → 今の状態」。"""
+def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list, sold: list,
+                       inv: list | None = None) -> list:
+    """変化があった商品だけ「起きたこと → 今の状態」。
+    inv(_fetch_fba_inventory の今の値)があれば、FBAに着いた後の移動中(倉庫の間・受領中)も輸送中に数え、
+    移動中の在庫が販売可能に出たり消えたりしただけの「販売開始」「売り切れ」は書かない(2026-12-18、
+    移動中のボトル等が毎日「販売開始」「売り切れ」「輸送中なし」と出ていた)。"""
     rows = {r['asin']: r for r in pipeline}
+    fba_moving: dict = {}
+    for x in inv or []:
+        fba_moving[x['asin']] = fba_moving.get(x['asin'], 0) + (x.get('inbound') or 0)
 
     def state(row: dict) -> str:
         left = _remaining(row)
         if left:
             cover = f"（約{row['days_of_cover']:.0f}日分）" if row['days_of_cover'] else ''
             return f'残り{left}個{cover}'
-        transit = _in_transit(row)
+        transit = _in_transit(row) + fba_moving.get(row['asin'], 0)
         return f'在庫は輸送中（{transit}個）' if transit else '在庫0（輸送中なし）'
 
     lines, seen = [], set()
@@ -199,6 +215,8 @@ def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list,
         if not row or asin in seen:
             continue
         seen.add(asin)
+        if inv is not None and (fba_moving.get(asin, 0) > 0 or event_type == sl.FBA_IN_STOCK) and not _remaining(row):
+            continue   # 移動中の在庫が一時的に販売可能に出入りしただけ(売れてはいない)
         what = '販売開始' if event_type == sl.FBA_IN_STOCK else '売り切れ'
         lines.append(f"・{display_name(row['name'])}: {what} → {state(row)}")
     return lines
@@ -206,17 +224,30 @@ def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list,
 
 # 発注の検討を出さない商品(CEO 2026-12-01: ダークフォグは出荷が終わったらSKUごと削除する)。削除したらここも消す
 MUTED_REORDER_NAMES = ('ダークフォグ',)
+# Amazonでおもちゃに分類された商品は追加で仕入れない(CEO 2026-12-19。子ども用品は$1M保険が必須で、
+# ウサハナ・チョコキャットが出品停止になった)。今ある在庫は売り切る。分類は商品ページごとに違うのでASINで持つ
+TOY_CATEGORY_ASINS = {
+    'B0F6D8YYPN',   # ミニマスコット ウサハナ (TOY_FIGURE)
+    'B0F6D9HLMM',   # ミニマスコット チョコキャット (TOY_FIGURE)
+    'B0F6D93HL4',   # ミニマスコット ウィッシュミーメル (TOY_FIGURE)
+    'B0F6D759XY',   # ミニマスコット シュガーバニーズ (TOY_FIGURE)
+    'B0CBDM2HKV',   # シール&ケース マイメロディ (TOYS_AND_GAMES)
+    'B0CBDLCCT5',   # シール&ケース ポチャッコ (TOYS_AND_GAMES)
+    'B0CBDKXTD2',   # シール&ケース リトルツインスターズ (TOYS_AND_GAMES)
+}
 
 
-def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int, compact: bool = False) -> tuple[list, list]:
+def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int, compact: bool = False,
+               extra: list | None = None) -> tuple[list, list]:
     """(行, 今回の要対応の一覧)。前回のまとめに無かったものに「新」。
     compact=True(LINE用)は、ASIN未紐付けを1行にまとめる。"""
-    found = [short_alert(a) for a in sl.alerts()]
+    found = (extra or []) + [short_alert(a) for a in sl.alerts()]
     previous = set(json.loads(sl._get_state(conn, ALERTS_STATE_KEY) or '[]'))
     reorder = [f"{display_name(r['name'])}: 残り{_remaining(r)}個（約{r['days_of_cover']:.0f}日分）→ 発注の検討"
                for r in pipeline if r['days_of_cover'] is not None and r['days_of_cover'] < sl.REORDER_COVER_DAYS
                and not _on_order(r)   # 発注済みの商品は出さない(CEO 2026-11-11)
-               and not any(m in (r['name'] or '') for m in MUTED_REORDER_NAMES)]
+               and not any(m in (r['name'] or '') for m in MUTED_REORDER_NAMES)
+               and r['asin'] not in TOY_CATEGORY_ASINS]
     # 納品前に高めにした価格(CEO 2026-11-11)は、販売できるようになったら手で戻す(CEO「手で戻す」)
     preorder = json.loads(sl._get_state(conn, PREORDER_STATE_KEY) or '{}')
     stock_by_asin = {r['asin']: r for r in pipeline}
@@ -270,7 +301,10 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
     return lines, len(proposals)
 
 
-def cumulative_line(out_dir: str = DASHBOARD_OUT) -> str | None:
+CUMULATIVE_STATE_KEY = 'report_cumulative_profit'
+
+
+def cumulative_line(out_dir: str = DASHBOARD_OUT, conn: sqlite3.Connection | None = None) -> str | None:
     """累積の収支を2行で(CEO 2026-12-15)。
     1行目: 売れた分だけ。仕入れ(商品代・税込)に対する利益と利益率、前日との差。利益 = 手取り − 仕入れ − 送料 − 関税で、
            送料・関税は便の実際の額(実額が来た便は実額)。手数料はAmazonの仕組みで避けられないので書かない。
@@ -283,10 +317,18 @@ def cumulative_line(out_dir: str = DASHBOARD_OUT) -> str | None:
         goods, profit = float(r['cum_goods']), float(r['cum_profit_act'])
         paid, rec = float(r['cum_paid']), float(r['cum_recovered'])
         qty = int(r['cum_qty'])
-        prev = float(rows[-2]['cum_profit_act']) if len(rows) > 1 and rows[-2].get('cum_profit_act') else None
         d = datetime.strptime(r['date'], '%Y-%m-%d')
     except (OSError, IndexError, KeyError, ValueError):
         return None
+    # 前日差は「前の朝に出した累積」と比べる(CEO 2026-12-16)。表の行は注文日(UTC)ごとで、朝8時の時点では
+    # 最後の行(今日)がほぼ0・その前の日も途中までなので、行どうしを比べると売れても+$0になっていた。
+    # 朝どうしで比べれば、遅れて入った注文もちょうど1回ずつ数えられる。同じ日に作り直しても同じ前日を使う。
+    prev = None
+    if conn is not None:
+        today = datetime.now(JST).date().isoformat()
+        state = json.loads(sl._get_state(conn, CUMULATIVE_STATE_KEY) or '{}')
+        prev = state.get('prev') if state.get('date') == today else state.get('value')
+        sl._set_state(conn, CUMULATIVE_STATE_KEY, json.dumps({'date': today, 'value': profit, 'prev': prev}))
     usd = lambda v: f"{'−' if v < 0 else ''}${abs(v):,.0f}"
     line = f"累積（{d.month}/{d.day}まで・{qty}個）仕入れ{usd(goods)}に対し利益{usd(profit)}"
     if goods > 0:
@@ -298,6 +340,145 @@ def cumulative_line(out_dir: str = DASHBOARD_OUT) -> str | None:
         pct = max(0.0, rec / paid * 100)
         n = min(10, round(pct / 10))
         line += f"\n回収 {'■' * n}{'□' * (10 - n)} {pct:.0f}%（{usd(paid)}のうち{usd(rec)}）"
+    return line
+
+
+STOCK_FLOW_STATE_KEY = 'report_stock_flow'
+
+
+def _fetch_fba_inventory() -> list | None:
+    """FBA在庫の内訳を今の値で(SKUごと)。2ページ目以降も details=true を付ける
+    (sp_client.get_inventory_summaries は2ページ目で details を落とす)。失敗したら None。"""
+    try:
+        from sp_api import client as sp_client
+        from sp_api.config import settings
+        out, token = [], None
+        while True:
+            params = {'granularityType': 'Marketplace', 'granularityId': settings.marketplace_id,
+                      'marketplaceIds': settings.marketplace_id, 'details': 'true'}
+            if token:
+                params['nextToken'] = token
+            data = sp_client._request('/fba/inventory/v1/summaries', params)
+            for x in (data.get('payload') or {}).get('inventorySummaries') or []:
+                d = x.get('inventoryDetails') or {}
+                reserved = d.get('reservedQuantity') or {}
+                out.append({'sku': x.get('sellerSku'), 'asin': x.get('asin'),
+                            'fulfillable': d.get('fulfillableQuantity') or 0,
+                            'inbound': (d.get('inboundShippedQuantity') or 0) + (d.get('inboundReceivingQuantity') or 0)
+                                       + (reserved.get('pendingTransshipmentQuantity') or 0)})
+            token = (data.get('pagination') or {}).get('nextToken')
+            if not token:
+                return out
+    except Exception:
+        return None
+
+
+# Amazonの出品エラーの言い換え(LINEで読める短さに)
+_LISTING_ISSUE_TEXT = {
+    '18503': '保険の承認が必要（おもちゃ扱い）',
+}
+
+
+def suppressed_lines(inv: list | None, names: dict) -> list:
+    """在庫(販売可能・移動中)があるのに買えない(BUYABLEでない)出品を1件1行で(CEO 2026-12-18)。
+    ウサハナ・チョコキャットが12/16ごろ「保険の承認が必要」で黙って止まり、気付くのが遅れたため。
+    出品を削除したSKU(取得できない)は対象外(在庫の流れの「滞留」で見える)。APIが使えなければ空。"""
+    if not inv:
+        return []
+    try:
+        from sp_api import client as sp_client
+        from sp_api.config import settings
+    except Exception:
+        return []
+    out = []
+    for x in inv:
+        stock = (x.get('fulfillable') or 0) + (x.get('inbound') or 0)
+        if not stock or not x.get('sku'):
+            continue
+        try:
+            data = sp_client._request(f"/listings/2021-08-01/items/{settings.seller_id}/{x['sku']}",
+                                      {'marketplaceIds': settings.marketplace_id, 'includedData': 'summaries,issues'})
+        except Exception:
+            continue
+        summary = (data.get('summaries') or [{}])[0]
+        if 'BUYABLE' in (summary.get('status') or []):
+            continue
+        errors = [i for i in data.get('issues') or [] if i.get('severity') == 'ERROR']
+        reason = (_LISTING_ISSUE_TEXT.get(str(errors[0].get('code')), f"Amazonのエラー{errors[0].get('code')}")
+                  if errors else '理由不明')
+        out.append(f"出品停止: {display_name(names.get(x.get('asin')) or summary.get('itemName'))}"
+                   f"（在庫{stock}個）{reason}")
+    return out
+
+
+def stock_flow_line(conn: sqlite3.Connection, pipeline: list, now: datetime, inv: list | None = None) -> str | None:
+    """在庫の流れを1行(CEO 2026-12-15)。例: 売れた221(+3)/$449 売れる112(−5)/$184 納品中297/$795 自宅0(未着202/$375) 滞留32/$118
+    仕入れ値は商品代・税込(×1.1)を利益の為替(REPORTING_USD_JPY)でドルに。1個の値はASINごとの平均の仕入れ値。
+    「売れた」だけは、すぐ上の累積の行(便ごとの仕入れ値)と揃えるため、その仕入れ額を使う(読めなければ平均で)。
+    - 売れた: これまでに売れた個数(キャンセル除く)。
+    - 売れる: FBAの販売可能数(出荷待ちの取り置きは元から入らない)。
+    - 納品中: 納品プラン済み・TNK倉庫(台帳) + Amazon側の発送済み・受領中・倉庫間の移動中。
+    - 自宅(未着): 自宅にあって未発送 / 仕入れ先から未着(未出荷+国内輸送中)。
+    - 滞留: 出品が無いSKUのFBA販売可能数(売る場所がない)。
+    売れない在庫は数えない(CEO): 出品している(毎朝の価格記録 price_snapshots の最新日に価格がある)SKU・ASINだけ数える。
+    ブランド未承認で出品できない物は出品が無いので自然に外れる。
+    前日差は前の朝に出した数と比べ、差が0の項目は括弧ごと書かない(同じ日に何度作っても同じ前日)。"""
+    try:
+        listed = {sku: asin for sku, asin in conn.execute(
+            "SELECT sku, asin FROM price_snapshots WHERE our_price IS NOT NULL "
+            "AND snapshot_on = (SELECT MAX(snapshot_on) FROM price_snapshots)")}
+        sold = conn.execute(
+            "SELECT SUM(i.quantity) FROM sp_order_items i JOIN sp_orders o ON o.order_id = i.order_id "
+            "WHERE UPPER(IFNULL(o.order_status, '')) NOT IN ('CANCELED', 'CANCELLED')").fetchone()[0] or 0
+    except sqlite3.Error:
+        return None
+    if not listed:
+        return None
+    if inv is None:
+        inv = _fetch_fba_inventory()
+    if inv is None:   # APIが使えない日は送る直前に同期した表で(倉庫間の移動中・発送済みは入らない)
+        inv = [{'sku': sku, 'asin': a, 'fulfillable': q or 0, 'inbound': r or 0} for sku, a, q, r in conn.execute(
+            'SELECT sku, asin, fulfillable_quantity, inbound_receiving_quantity FROM sp_fba_inventory')]
+    asins = set(listed.values())
+    unit = {a: c for a, c in conn.execute(
+        'SELECT asin, SUM(IFNULL(amount_jpy, 0)) / SUM(quantity) FROM jp_purchase_records '
+        'WHERE asin IS NOT NULL AND quantity > 0 GROUP BY asin')}
+    usd = lambda pairs: sum(n * (unit.get(a) or 0) for a, n in pairs) * 1.1 / of.REPORTING_USD_JPY
+    sold_by_asin = conn.execute(
+        "SELECT i.asin, SUM(i.quantity) FROM sp_order_items i JOIN sp_orders o ON o.order_id = i.order_id "
+        "WHERE UPPER(IFNULL(o.order_status, '')) NOT IN ('CANCELED', 'CANCELLED') GROUP BY i.asin").fetchall()
+    try:
+        with open(f'{DASHBOARD_OUT}/sales_trend.csv', newline='') as fh:
+            sold_cost = float(list(csv.DictReader(fh))[-1]['cum_goods'])
+    except (OSError, IndexError, KeyError, ValueError):
+        sold_cost = usd(sold_by_asin)
+    cost = {'sold': sold_cost,
+            'sellable': usd((x['asin'], x['fulfillable']) for x in inv if x['sku'] in listed),
+            'inbound': usd([(x['asin'], x['inbound']) for x in inv if x['sku'] in listed]
+                           + [(r['asin'], r['planned'] + r['at_tnk']) for r in pipeline if r['asin'] in asins]),
+            'home': usd((r['asin'], r['at_home']) for r in pipeline if r['asin'] in asins),
+            'arriving': usd((r['asin'], r['awaiting_supplier'] + r['domestic_transit']) for r in pipeline if r['asin'] in asins),
+            'stranded': usd((x['asin'], x['fulfillable']) for x in inv if x['sku'] not in listed)}
+    v = {'sold': int(sold),
+         'sellable': sum(x['fulfillable'] for x in inv if x['sku'] in listed),
+         'inbound': sum(x['inbound'] for x in inv if x['sku'] in listed)
+                    + sum(r['planned'] + r['at_tnk'] for r in pipeline if r['asin'] in asins),
+         'home': sum(r['at_home'] for r in pipeline if r['asin'] in asins),
+         'arriving': sum(r['awaiting_supplier'] + r['domestic_transit'] for r in pipeline if r['asin'] in asins),
+         'stranded': sum(x['fulfillable'] for x in inv if x['sku'] not in listed)}
+    today = now.astimezone(JST).date().isoformat()
+    state = json.loads(sl._get_state(conn, STOCK_FLOW_STATE_KEY) or '{}')
+    prev = (state.get('prev') if state.get('date') == today else state.get('values')) or {}
+    sl._set_state(conn, STOCK_FLOW_STATE_KEY, json.dumps({'date': today, 'values': v, 'prev': prev}))
+
+    def f(key: str) -> str:
+        d = v[key] - prev[key] if key in prev else 0
+        return (f"{v[key]}" + (f"({'+' if d > 0 else '−'}{abs(d)})" if d else '')
+                + (f"/${cost[key]:,.0f}" if v[key] else ''))
+
+    line = f"売れた{f('sold')} 売れる{f('sellable')} 納品中{f('inbound')} 自宅{f('home')}(未着{f('arriving')})"
+    if v['stranded'] or prev.get('stranded'):
+        line += f" 滞留{f('stranded')}"
     return line
 
 
@@ -315,9 +496,11 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     moved = sl.movements(since_iso, names, include_stock_changes=False)
     with sqlite3.connect(of.DB_PATH) as conn:
         sold = sales(conn, since_iso, until_iso)
-        changes = stock_change_lines(conn, since_iso, pipeline, sold)
+        inv = _fetch_fba_inventory()
+        changes = stock_change_lines(conn, since_iso, pipeline, sold, inv)
         prices, price_count = price_lines(conn, names) if not (evening or line_mode) else ([], 0)
-        todo, alerts_now = todo_lines(conn, pipeline, price_count, compact=line_mode)
+        todo, alerts_now = todo_lines(conn, pipeline, price_count, compact=line_mode,
+                                      extra=suppressed_lines(inv, names))
         previous = set(json.loads(sl._get_state(conn, ALERTS_STATE_KEY) or '[]'))
     if evening and not line_mode and not (sold or moved or changes or set(alerts_now) - previous):
         return None, alerts_now
@@ -325,9 +508,14 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     heading = label or ('夜' if evening else '朝')
     lines = [f"【{heading}のまとめ {now.astimezone(JST):%-m/%-d}】"]
     if not evening and heading == '朝':
-        cum = cumulative_line()
+        with sqlite3.connect(of.DB_PATH) as conn:
+            cum = cumulative_line(conn=conn)
         if cum:
             lines.append(cum)
+        with sqlite3.connect(of.DB_PATH) as conn:
+            stock = stock_flow_line(conn, pipeline, now, inv)
+        if stock:
+            lines.append(stock)
     lines += sales_lines(sold, names)
     lines += ['', '★やること'] + (todo or ['なし'])
     lines += ['', '在庫の変化'] + (changes or ['・なし'])

@@ -39,6 +39,9 @@ class TestDailyReport(unittest.TestCase):
         p = mock.patch.object(dr.prv.pr, 'INTL_SHIPPING_USD', 0.75)
         p.start()
         self.addCleanup(p.stop)
+        inv = mock.patch.object(dr, '_fetch_fba_inventory', return_value=None)   # 本物のAPIを呼ばない
+        inv.start()
+        self.addCleanup(inv.stop)
 
     def tearDown(self):
         self.conn.close()
@@ -84,6 +87,9 @@ class TestDailyReport(unittest.TestCase):
             self.assertIn('発注の検討', '\n'.join(lines))
             lines, _ = dr.todo_lines(self.conn, [dict(row, awaiting_supplier=30)], 0)
             self.assertEqual(lines, [])
+            # おもちゃに分類された商品は追加で仕入れないので出さない(CEO 2026-12-19)
+            lines, _ = dr.todo_lines(self.conn, [dict(row, asin='B0CBDLCCT5')], 0)
+            self.assertEqual(lines, [])
 
     def test_evening_without_news_is_not_sent(self):
         with mock.patch.object(sl, 'alerts', return_value=[]):
@@ -105,15 +111,46 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class TestSuppressedLines(unittest.TestCase):
+    def _run(self, responses):
+        inv = [{'sku': 'S1', 'asin': 'A1', 'fulfillable': 0, 'inbound': 4},
+               {'sku': 'S2', 'asin': 'A2', 'fulfillable': 3, 'inbound': 0},
+               {'sku': 'S3', 'asin': 'A3', 'fulfillable': 0, 'inbound': 0}]   # 在庫なしは調べない
+        calls = []
+
+        def fake(path, params):
+            sku = path.rsplit('/', 1)[1]
+            calls.append(sku)
+            return responses[sku]
+        with mock.patch('sp_api.client._request', side_effect=fake):
+            out = dr.suppressed_lines(inv, {'A1': '【サンリオ】ミニマスコット ウサハナ', 'A2': 'パタップ'})
+        return out, calls
+
+    def test_not_buyable_with_stock_is_reported(self):
+        out, calls = self._run({
+            'S1': {'summaries': [{'status': ['DISCOVERABLE']}],
+                   'issues': [{'code': 18503, 'severity': 'ERROR'}, {'code': 1, 'severity': 'WARNING'}]},
+            'S2': {'summaries': [{'status': ['BUYABLE', 'DISCOVERABLE']}], 'issues': []}})
+        self.assertEqual(calls, ['S1', 'S2'])
+        self.assertEqual(out, ['出品停止: ミニマスコット ウサハナ（在庫4個）保険の承認が必要（おもちゃ扱い）'])
+
+    def test_unknown_error_and_deleted_listing(self):
+        out, _ = self._run({'S1': {'summaries': [{'status': ['DISCOVERABLE']}], 'issues': [{'code': 999, 'severity': 'ERROR'}]},
+                            'S2': {'summaries': [{'status': []}], 'issues': []}})
+        self.assertEqual(out, ['出品停止: ミニマスコット ウサハナ（在庫4個）Amazonのエラー999',
+                               '出品停止: パタップ（在庫3個）理由不明'])
+        self.assertEqual(dr.suppressed_lines(None, {}), [])
+
+
 class TestCumulativeLine(unittest.TestCase):
-    def test_reads_last_two_rows(self):
+    def test_reads_last_row(self):   # 前日差は朝ごとの記録(conn)と比べるので、conn なしでは出さない
         with tempfile.TemporaryDirectory() as d:
             Path(d, 'sales_trend.csv').write_text(
                 'date,cum_qty,cum_goods,cum_profit_act,cum_paid,cum_recovered\n'
                 '2026-12-13,218,441,216.2,2396,1094\n'
                 '2026-12-14,221,449,218.4,2396,1107\n')
             self.assertEqual(dr.cumulative_line(d),
-                             '累積（12/14まで・221個）仕入れ$449に対し利益$218（49%） 前日+$2\n'
+                             '累積（12/14まで・221個）仕入れ$449に対し利益$218（49%）\n'
                              '回収 ■■■■■□□□□□ 46%（$2,396のうち$1,107）')
 
     def test_old_csv_without_columns(self):
