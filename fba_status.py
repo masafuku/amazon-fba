@@ -5,7 +5,7 @@
 - FBAの数はAmazonの在庫API(今の値、details=true)から取る。DBの sp_fba_inventory は3時間ごとの同期なので使わない。
 - 自宅・発注済み・TNK・国際輸送の数は在庫台帳(stock_ledger.stock_pipeline、AWSのDB)から取る。
 - 前回の実行結果を ~/fba_status/YYYY-MM-DD.json(JST)に保存し、それより前の日の結果と比べて「前回から」を出す。
-  DBのバックアップではない(在庫APIの数だけの小さなファイル)。14日より古いものは消す。
+  DBのバックアップではない(在庫APIの数だけの小さなファイル)。60日より古いものは消す(便のリードタイム記録用、2026-12-20に14日から変更)。
 - --listings で出品の状態(BUYABLE=購入できる / DISCOVERABLE=検索に出るだけ)も見る(1SKU約1秒)。
 
 使い方(AWSの作業ディレクトリで):
@@ -26,7 +26,7 @@ from sp_api import client as sp_client
 from sp_api.config import settings
 
 SNAPSHOT_DIR = Path.home() / 'fba_status'
-KEEP_DAYS = 14
+KEEP_DAYS = 60  # 便のリードタイム記録に使う(CEO 2026-12-20、14→60日)
 FIELDS = ('fulfillable', 'inbound_receiving', 'transshipment', 'customer_order', 'fc_processing',
           'researching', 'research_short', 'research_mid', 'research_long', 'unfulfillable')
 
