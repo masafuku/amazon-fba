@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sqlite3
 import time
 from collections import defaultdict
@@ -300,6 +301,28 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             return None
         f = fees.total(asin, price)
         return None if f is None else price - f - cost_jpy * COST_TAX / USD_JPY
+
+    # 損益分岐点(CEO 2026-12-15): 手数料(実額・価格で変わる)+原価(税込)+国際送料(まだ売れていない在庫の便のうち一番高い
+    # 1個あたり、重さ按分=pricing_rule の最低価格と同じ)+関税(原産国別・税抜原価に)を引いて0になる価格。セント単位で切り上げ
+    def breakeven(asin, cost_jpy, start, ship_usd):
+        other = ship_usd + cost_jpy / USD_JPY * pr.duty_rate(asin) + cost_jpy * COST_TAX / USD_JPY
+        p = round(max(start or 0, other + 1), 2)
+        for _ in range(8):
+            f = fees.total(asin, p)
+            if f is None:
+                return None
+            nxt = math.ceil((f + other) * 100 - 1e-9) / 100
+            if abs(nxt - p) < 0.005:
+                break
+            p = nxt
+        for _ in range(50):
+            f = fees.total(asin, p)
+            if f is None:
+                return None
+            if p - f - other >= -1e-9:
+                return p
+            p = round(p + 0.01, 2)
+        return None
 
     def main_sku(asin, skus):
         return sorted(skus, key=lambda s: (-sales_by_sku.get(s, 0), prices.get(s) is None))[0]
@@ -641,7 +664,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
     def prow(product):
         return prod.setdefault(product, dict(product=product, sent=0, sold=0, sold_pending=0, sellable=0, home=0,
                                              incoming=0, price=None, unit_profit=None, sold_profit=0.0, has_sold=False,
-                                             cost_jpy=None, in_stock_days=0, sold_in_stock=0, ship_per_unit=None, lost=0, order=(99, ''),
+                                             cost_jpy=None, in_stock_days=0, sold_in_stock=0, ship_per_unit=None, ship_sold=None, breakeven=None, lost=0, order=(99, ''),
                                              asins=set()))
     for r in item_rows:
         p = prow(r['product'])
@@ -672,6 +695,29 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         p['asins'].add(a)
         p['home'] += home_left
         p['incoming'] += incoming
+    import unit_shipping
+    try:
+        ship_rates = unit_shipping.shipment_rates()
+    except Exception:   # noqa: BLE001  送料が取れなくても在庫表は出す(見積りに落ちる)
+        ship_rates = {}
+    # ASINごとの損益分岐点(原価と価格のある商品)。毎日 breakeven_daily に残す
+    be_by_asin, be_rows = {}, []
+    with sqlite3.connect(of.DB_PATH) as sconn:
+        for a in sorted({a for p in prod.values() for a in p['asins']}):
+            cj = avg_cost.get(a)
+            sku, price = price_of(a)
+            if cj is None or not price:
+                continue
+            fship = unit_shipping.floor_shipping(sconn, a, ship_rates)
+            be = breakeven(a, cj, price, fship)
+            if be is None:
+                continue
+            be_by_asin[a] = be
+            be_rows.append((today, a, sku, be, round(fship, 4), round(cj / USD_JPY * pr.duty_rate(a), 4), round(cj, 1), price))
+        sconn.execute('''CREATE TABLE IF NOT EXISTS breakeven_daily (
+            snapshot_on TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT, breakeven_usd REAL NOT NULL, ship_usd REAL, duty_usd REAL,
+            cost_jpy REAL, our_price REAL, PRIMARY KEY (snapshot_on, asin))''')
+        sconn.executemany('INSERT OR REPLACE INTO breakeven_daily VALUES (?,?,?,?,?,?,?,?)', be_rows)
     for p in prod.values():
         for a in p['asins']:
             p['sellable'] += inv.get(a, 0)
@@ -684,7 +730,17 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             p['price'] = price
             p['cost_jpy'] = None if cj is None else round(cj)
             p['unit_profit'] = unit_profit(a, price, cj) if price and cj is not None else None
-            p['ship_per_unit'] = None if cj is None else intl_est + cj / USD_JPY * pr.duty_rate(a)
+            # 国際送料は便の実額を重さで按分した1個あたり(unit_shipping、CEO 2026-12-15)。古い便から売れるとみなし、
+            # ship_per_unit は次に売れる1個、ship_sold は売れた分の合計(どちらも関税込み)
+            if cj is None:
+                p['ship_per_unit'] = p['ship_sold'] = None
+            else:
+                duty = cj / USD_JPY * pr.duty_rate(a)
+                with sqlite3.connect(of.DB_PATH) as sconn:
+                    n = unit_shipping.sold_before(sconn, a)
+                    p['ship_per_unit'] = unit_shipping.shipping_for(sconn, a, ship_rates, n) + duty
+                    p['ship_sold'] = sum(unit_shipping.shipping_for(sconn, a, ship_rates, i) for i in range(p['sold'])) + p['sold'] * duty
+            p['breakeven'] = be_by_asin.get(a)
     # FBA在庫の内訳(倉庫間移動中・FC受領中・調査中)。積み上げグラフの区分(CEO 11/21)
     import fba_status
     sku_inv = fba_status.fetch_inventory()
@@ -706,6 +762,25 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
             bought_unlinked[unlinked_names.get(x['sd_product_no'], '')] += x['quantity'] or 0
     for p in prod.values():
         p['bought'] = sum(bought_asin.get(a, 0) for a in p['asins']) + bought_unlinked.get(p['product'], 0)
+    # Amazon全体の月販・競合数(dashboard_market.py が週1回保存)と当社の30日の販売数(CEO 2026-12-19)
+    mkt_path = Path(__file__).with_name('dashboard_market.json')
+    mkt = json.loads(mkt_path.read_text()) if mkt_path.exists() else {}
+    d30 = (datetime.fromisoformat(today) - timedelta(days=30)).date().isoformat()
+    sold30 = defaultdict(int)
+    for r in sold_items:
+        if (r['purchase_date'] or '')[:10] > d30:
+            sold30[r['asin']] += r['quantity'] or 0
+    for p in prod.values():
+        ms = [mkt[a] for a in p['asins'] if a in mkt and mkt[a].get('monthly_sold') is not None]
+        p['market_sold'] = sum(m['monthly_sold'] for m in ms) if ms else None
+        p['market_est'] = any(m.get('estimated') for m in ms)
+        p['sold_30d'] = sum(sold30.get(a, 0) for a in p['asins'])
+        p['share'] = round(100 * p['sold_30d'] / p['market_sold']) if p['market_sold'] else None
+        oc = [mkt[a] for a in p['asins'] if a in mkt and mkt[a].get('offers') is not None]
+        p['offers'] = max((m['offers'] for m in oc), default=None)
+        p['offers_fba'] = max((m.get('offers_fba') or 0 for m in oc), default=None)
+        at_fba = p['sellable'] + p['transship'] + p['receiving']
+        p['days_left'] = round(at_fba / (p['sold_30d'] / 30)) if p['sold_30d'] and at_fba else None
     stock_out = []
     for p in sorted(prod.values(), key=lambda p: (p['sent'] == 0 and p['incoming'] == 0, p['sent'] == 0, p['order'])):
         stock_out.append(dict(product=p['product'], bought=p['bought'], sent=p['sent'], sold=p['sold'], sold_pending=p['sold_pending'],
@@ -717,7 +792,16 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
                               in_stock_days=p['in_stock_days'] if p['price'] is not None else '',
                               sold_in_stock=p['sold_in_stock'] if p['price'] is not None else '',
                               ship_per_unit='' if p['ship_per_unit'] is None else f"{p['ship_per_unit']:.3f}",
-                              lost=p['lost'], transship=p['transship'], receiving=p['receiving'], research=p['research']))
+                              lost=p['lost'], transship=p['transship'], receiving=p['receiving'], research=p['research'],
+                              ship_sold='' if p['ship_sold'] is None else f"{p['ship_sold']:.3f}",
+                              breakeven='' if p.get('breakeven') is None else f"{p['breakeven']:.2f}",
+                              market_sold='' if p['market_sold'] is None else p['market_sold'],
+                              market_est=1 if p['market_est'] else '',
+                              sold_30d=p['sold_30d'],
+                              share='' if p['share'] is None else p['share'],
+                              offers='' if p['offers'] is None else p['offers'],
+                              offers_fba='' if p['offers_fba'] is None else p['offers_fba'],
+                              days_left='' if p['days_left'] is None else p['days_left']))
     ctx = dict(today=today, item_rows=item_rows, ship_rows=ship_rows, shipments_out=shipments_out, alloc=alloc,
                targets=targets, events=events, snapshots=snapshots, bb=bb, price_of=price_of, capped=capped,
                base_price=base_price, fees=fees, sold_items=sold_items, intl_est=intl_est)
