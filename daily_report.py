@@ -528,6 +528,15 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
             review = [f'・結果を読めませんでした: {exc}']
         if review:
             lines += ['', '評価のお願い'] + review
+    if not evening:
+        # 健全性・返品・補填・滞留・出品可否(account_reports.py が毎朝6:45に取る、CEO 2026-12-20)
+        try:
+            import account_reports
+            account = account_reports.summary_lines(since_iso, names)
+        except Exception as exc:  # noqa: BLE001
+            account = [f'・読めませんでした: {exc}']
+        if account:
+            lines += ['', 'アカウント'] + account
     if not line_mode:
         lines += ['', '新しい動き'] + ([f'・{m}' for m in moved] or ['・なし'])
     if prices:
