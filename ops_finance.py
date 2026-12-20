@@ -2292,6 +2292,34 @@ def new_agent_run_id() -> str:
     return f"agent-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
 
+def _load_measured_dims(asins) -> dict:
+    """asin -> 実測値のdict(weight_kg, dims_cm, weight_kg_sp_api, weight_estimated, measured_note, measured_before)。
+    agent_candidates で data_json に measured_note がある最新の行から取る。無ければ空。"""
+    asins = [a for a in asins if a]
+    if not asins:
+        return {}
+    out = {}
+    with sqlite3.connect(DB_PATH) as conn:
+        for i in range(0, len(asins), 500):
+            chunk = asins[i:i + 500]
+            rows = conn.execute(
+                f'SELECT asin, data_json FROM agent_candidates WHERE asin IN ({",".join("?" * len(chunk))}) '
+                "AND data_json LIKE '%measured_note%' ORDER BY created_at ASC, id ASC", chunk).fetchall()
+            for asin, data_json in rows:   # 古い順に見て、最後(最新)の行で上書き
+                try:
+                    d = json.loads(data_json)
+                except ValueError:
+                    continue
+                if not d.get('measured_note'):
+                    continue
+                out[asin] = {
+                    'weight_kg': d.get('weight_kg'), 'weight_kg_sp_api': d.get('weight_kg_sp_api'),
+                    'dims_cm': d.get('dims_cm'), 'weight_estimated': False,
+                    'measured_note': d.get('measured_note'), 'measured_before': d.get('measured_before'),
+                }
+    return out
+
+
 def persist_agent_run(
     category: str, evaluation: dict, run_id: str = None,
     source_type: str = 'keyword', seller_id: str = None,
@@ -2316,9 +2344,17 @@ def persist_agent_run(
     run_id = run_id or new_agent_run_id()
     created_at = datetime.now(timezone.utc).isoformat()
 
+    # CEOが実測した重さ・寸法(data_json に measured_note がある行)は、同じASINの新しい行にも引き継ぐ
+    # (2026-12-20、Keepa/Amazonの登録値で上書きしない)。
+    measured = _load_measured_dims({
+        item['asin'] for key in ('qualified', 'rejected') for item in evaluation.get(key, []) if item.get('asin')
+    })
+
     rows = []
     for qualified_flag, items in ((1, evaluation.get('qualified', [])), (0, evaluation.get('rejected', []))):
         for item in items:
+            if item.get('asin') in measured:
+                item = {**item, **measured[item['asin']]}
             rows.append((
                 run_id,
                 category,

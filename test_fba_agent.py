@@ -139,3 +139,33 @@ class TestFetchKeepaProducts(unittest.TestCase):
 
         self.assertEqual(products[0]["asin"], "B00EXAMPLE")
         self.assertEqual(products[0]["title"], "Example Product")
+
+
+class TestPersistKeepsMeasuredDims(unittest.TestCase):
+    """CEO実測の重さ・寸法(measured_note)は、スキャンで足される新しい行にも引き継がれる。"""
+
+    def test_new_row_inherits_measured_dims(self):
+        import json, sqlite3, tempfile, os
+        import ops_finance as of
+        old_path = of.DB_PATH
+        with tempfile.TemporaryDirectory() as tmp:
+            of.DB_PATH = os.path.join(tmp, 't.sqlite3')
+            try:
+                of.init_ops_tables()
+                measured = {'weight_kg': 0.0095, 'dims_cm': [10.2, 7.2, 0.41], 'measured_note': 'CEO実測'}
+                of.persist_agent_run('x', {'qualified': [{'asin': 'B0TEST', 'weight_kg': 0.5, 'dims_cm': [1, 1, 1],
+                                                     'measured_note': 'CEO実測', **measured}], 'rejected': []})
+                of.persist_agent_run('x', {'qualified': [{'asin': 'B0TEST', 'weight_kg': 0.5, 'dims_cm': [20, 20, 5], 'weight_estimated': True},
+                                                    {'asin': 'B0OTHER', 'weight_kg': 0.3, 'dims_cm': [2, 2, 2]}], 'rejected': []})
+                with sqlite3.connect(of.DB_PATH) as c:
+                    rows = {a: (w, json.loads(d)) for a, w, d in c.execute(
+                        'SELECT asin, weight_kg, data_json FROM agent_candidates ORDER BY id')}
+                    new = c.execute("SELECT weight_kg, weight_estimated, data_json FROM agent_candidates WHERE asin='B0TEST' ORDER BY id DESC LIMIT 1").fetchone()
+                    other = c.execute("SELECT weight_kg, data_json FROM agent_candidates WHERE asin='B0OTHER'").fetchone()
+                self.assertEqual(new[0], 0.0095)
+                self.assertEqual(new[1], 0)
+                self.assertEqual(json.loads(new[2])['dims_cm'], [10.2, 7.2, 0.41])
+                self.assertEqual(other[0], 0.3)                          # 実測のないASINはそのまま
+                self.assertEqual(json.loads(other[1])['dims_cm'], [2, 2, 2])
+            finally:
+                of.DB_PATH = old_path
