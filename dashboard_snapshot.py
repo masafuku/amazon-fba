@@ -744,6 +744,10 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
     # FBA在庫の内訳(倉庫間移動中・FC受領中・調査中)。積み上げグラフの区分(CEO 11/21)
     import fba_status
     sku_inv = fba_status.fetch_inventory()
+    try:   # 日ごとの在庫の数を残す(便のリードタイム記録用、CEO 2026-12-20)。失敗してもダッシュボードは作る
+        fba_status.save_snapshot(sku_inv)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[WARN] 在庫の日ごとの保存に失敗しました: {exc}')
     by_asin = defaultdict(lambda: {'transship': 0, 'receiving': 0, 'research': 0})
     for x in sku_inv.values():
         if x.get('asin'):

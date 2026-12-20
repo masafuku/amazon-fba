@@ -12,7 +12,8 @@ SSH: `ssh -i ~/.ssh/LightsailDefaultKey-ap-northeast-1.pem ubuntu@52.199.161.97`
 
 ## 1. 実行(AWS)
 
-`fba_status.py` はAWSに常駐させていない(デプロイはCEO承認制)。ローカルの最新を `/tmp` に送って実行する:
+AWSの作業ディレクトリにも `fba_status.py` がある(毎朝の `dashboard_snapshot.py` が `fetch_inventory` を使う)。
+そこを書き換えるのはデプロイ(CEO承認制)なので、確認のときはローカルの最新を `/tmp` に送って実行する:
 
 ```bash
 K=~/.ssh/LightsailDefaultKey-ap-northeast-1.pem
@@ -49,8 +50,14 @@ ssh -i $K ubuntu@52.199.161.97 'cd /home/ubuntu/work/amazon-fba && PYTHONPATH=. 
 進行中の便(Amazon着〜全部販売可能まで)があれば、メモ [[asin-first-sellable-leadtime]] のまとめ表と便ごとの詳細に節目を足す。
 - 節目: TNK着・TNK発送(台帳の tnk_arrived/tnk_shipped)、Amazon着(Gmail「FBA Inbound Shipment Checked-In (FBA…)」)、
   移動中に出た日、**最初の1個が販売可能になった日**(SKUごと)、ほぼ全部が販売可能になった日。
-- 日ごとの数は AWS `~/fba_status/<日付>.json`(SKUごとの fulfillable/inbound_receiving/transshipment)で追える。60日で消える(2026-12-20に14日から延長)。
+- 日ごとの数は AWS `~/fba_status/<日付>.json`(SKUごとの fulfillable/inbound_receiving/transshipment)で追える。毎朝の dashboard_snapshot.py が保存する(2026-12-20〜)。60ファイル分残る。
 - 便の中身(SKUと数)は `/fba/inbound/v0/shipments/<FBA…>/items`。
+- **一瞬の販売可能に注意**: 移動中の在庫が数時間だけ販売可能に数えられ、売れずに0へ戻ることがある
+  (第4便: 12/17 6時〜8時半、12/19 3時〜6時)。台帳の `fba_in_stock`(3時間ごとの同期)だけで「最初の販売可能」を決めず、
+  一瞬の日と安定して販売可能になった日を分けて書く。
+- 販売可能が0に戻ったとき、売れたのか戻っただけかは Sales API で確かめる
+  (`/sales/v1/orderMetrics`、`sku` と `granularity=Hour`。確定前の注文の個数・売値も出る)。
+  発送した数 = 販売可能+移動中+受領中+注文の引当+販売数 で照らし合わせてもよい。
 
 ## 注意
 

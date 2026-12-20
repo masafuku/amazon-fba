@@ -4,7 +4,7 @@
 「在庫状況」「入庫は進んでる？」「どれが買える状態？」に答えるためのもの(スキル fba-status)。
 - FBAの数はAmazonの在庫API(今の値、details=true)から取る。DBの sp_fba_inventory は3時間ごとの同期なので使わない。
 - 自宅・発注済み・TNK・国際輸送の数は在庫台帳(stock_ledger.stock_pipeline、AWSのDB)から取る。
-- 前回の実行結果を ~/fba_status/YYYY-MM-DD.json(JST)に保存し、それより前の日の結果と比べて「前回から」を出す。
+- 実行結果を ~/fba_status/YYYY-MM-DD.json(JST)に保存し(毎朝の dashboard_snapshot.py も save_snapshot で保存)、それより前の日の結果と比べて「前回から」を出す。
   DBのバックアップではない(在庫APIの数だけの小さなファイル)。60日より古いものは消す(便のリードタイム記録用、2026-12-20に14日から変更)。
 - --listings で出品の状態(BUYABLE=購入できる / DISCOVERABLE=検索に出るだけ)も見る(1SKU約1秒)。
 
@@ -89,6 +89,12 @@ def _save(today: str, inventory: dict) -> None:
     (SNAPSHOT_DIR / f'{today}.json').write_text(json.dumps(inventory, ensure_ascii=False))
     for p in sorted(SNAPSHOT_DIR.glob('*.json'))[:-KEEP_DAYS]:
         p.unlink()
+
+
+def save_snapshot(inventory: dict) -> None:
+    """今日(JST)の在庫の数を保存する。毎朝の dashboard_snapshot.py からも呼ぶ(便のリードタイム記録用、CEO 2026-12-20)。
+    同じ日に何度呼んでも、その日の最後の値で上書きするだけ。"""
+    _save(datetime.now(stock_ledger.JST).date().isoformat(), inventory)
 
 
 def build(listings: bool = False, save: bool = True) -> dict:
