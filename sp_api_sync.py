@@ -226,6 +226,43 @@ def sync_finances(order_ids: list) -> list:
     return failed
 
 
+SERVICE_FEE_LOOKBACK_DAYS = 120
+
+
+def sync_service_fees(days: int = SERVICE_FEE_LOOKBACK_DAYS) -> int:
+    """注文に紐づかないサービス手数料(入荷待ち配置サービス手数料 FBAInboundConvenienceFee など)を取り込む。
+    AmazonOrderId に納品番号(FBA…)が入って届く。便ごとの利益から引くために sp_service_fees に保存する(費用はプラス)。
+    取得できた納品番号の分は洗い替えるので、何度呼んでも重複しない。戻り値は保存した件数。"""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows, token = [], None
+    while True:
+        params = {"PostedAfter": since, "MaxResultsPerPage": 100}
+        if token:
+            params = {"NextToken": token}
+        time.sleep(FINANCE_PACING_SECONDS)
+        payload = sp_client._request("/finances/v0/financialEvents", params).get("payload", {})
+        for ev in payload.get("FinancialEvents", {}).get("ServiceFeeEventList", []) or []:
+            ref = ev.get("AmazonOrderId") or ev.get("FeeReason") or ""
+            for fee in ev.get("FeeList", []) or []:
+                amount = fee.get("FeeAmount", {}).get("CurrencyAmount")
+                if amount is not None:
+                    rows.append((ref, fee.get("FeeType", "Unknown"), ev.get("FeeDescription") or "", -float(amount)))
+        token = payload.get("NextToken")
+        if not token:
+            break
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(of.DB_PATH, timeout=30) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS sp_service_fees (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT, fee_type TEXT, description TEXT,
+            amount_usd REAL NOT NULL, synced_at TEXT)""")
+        refs = {r[0] for r in rows}
+        for ref in refs:
+            conn.execute("DELETE FROM sp_service_fees WHERE ref = ?", (ref,))
+        conn.executemany("INSERT INTO sp_service_fees(ref, fee_type, description, amount_usd, synced_at) VALUES (?,?,?,?,?)",
+                         [(a, b, c, d, now) for a, b, c, d in rows])
+    return len(rows)
+
+
 def sync_inventory() -> None:
     collected = []
     next_token = None
@@ -286,6 +323,12 @@ def run_once(lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> None:
         else:
             of.set_sp_sync_state(finances_synced_at=now_iso)
         logger.info("Finances同期完了")
+
+    # サービス手数料(入荷待ち配置サービス手数料など)。便ごとの利益から引く。失敗しても他の同期結果は残す。
+    try:
+        logger.info(f"サービス手数料同期: {sync_service_fees()}件")
+    except Exception as exc:
+        logger.warning(f"サービス手数料の同期に失敗: {exc}")
 
     logger.info("FBA在庫スナップショット取得開始")
     sync_inventory()
