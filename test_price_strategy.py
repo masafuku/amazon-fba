@@ -65,12 +65,12 @@ class TestOfferLayers(unittest.TestCase):
     def test_groups_live_new_offers_and_excludes_ours(self):
         product = {'liveOffersOrder': [0, 1, 2, 3], 'offers': [
             {'sellerId': 'ME', 'condition': 1, 'offerCSV': [1, 899, 0], 'stockCSV': [1, 5]},
-            {'sellerId': 'A', 'condition': 1, 'offerCSV': [1, 899, 0], 'stockCSV': [1, 7]},
+            {'sellerId': 'A', 'condition': 1, 'offerCSV': [1, 899, 0], 'stockCSV': [1, 7], 'isFBA': True},
             {'sellerId': 'B', 'condition': 1, 'offerCSV': [1, 849, 100], 'stockCSV': [1, 3]},
             {'sellerId': 'C', 'condition': 2, 'offerCSV': [1, 500, 0], 'stockCSV': [1, 9]},   # 中古
             {'sellerId': 'D', 'condition': 1, 'offerCSV': [1, 100, 0], 'stockCSV': [1, 9]},   # 出品終了
         ]}
-        self.assertEqual(ps._offer_layers(product, 'ME'), [[8.99, 1, 7], [9.49, 1, 3]])
+        self.assertEqual(ps._offer_layers(product, 'ME'), [[8.99, 1, 7, 1, 7], [9.49, 1, 3, 0, 0]])
 
 
 if __name__ == '__main__':

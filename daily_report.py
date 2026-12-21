@@ -265,10 +265,12 @@ def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int, compa
     return lines, items
 
 
-def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
+def price_lines(conn: sqlite3.Connection, names: dict, proposals_on: bool = False) -> tuple[list, int]:
+    """価格の振り返り・利益率の低い商品。proposals_on=True で price_strategy の値上げ・値下げ提案も出す
+    (朝のまとめでは 2026-12-21 から sell_advice.py の「売り方の示唆」に置き換えたので出さない)。"""
     day, rows = price_strategy.latest_proposals(conn)
     proposals = sorted((r for r in rows if r['action'] in ('raise', 'cut') and r['profit_target'] is not None and r['profit_now'] is not None),
-                       key=lambda r: -(r['profit_target'] - r['profit_now']))
+                       key=lambda r: -(r['profit_target'] - r['profit_now'])) if proposals_on else []
     lines = []
     label = {'raise': '値上げ', 'cut': '値下げ'}
     for r in proposals[:MAX_PRICE_ITEMS]:
@@ -278,7 +280,7 @@ def price_lines(conn: sqlite3.Connection, names: dict) -> tuple[list, int]:
         lines.append(f"  理由: {r['reason']}")
     if len(proposals) > MAX_PRICE_ITEMS:
         lines.append(f"・ほか{len(proposals) - MAX_PRICE_ITEMS}件（ダッシュボード）")
-    feedback = [display_name(r['name']) for r in rows if r['action'] == 'feedback']
+    feedback = [display_name(r['name']) for r in rows if r['action'] == 'feedback'] if proposals_on else []
     if feedback:
         lines.append(f"・売れないのは評価の問題: {'、'.join(feedback)}")
     low = [r for r in market_prices.roi_rows() if r['roi'] is not None and r['roi'] < market_prices.ROI_ALERT_THRESHOLD]
@@ -537,10 +539,29 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
             account = [f'・読めませんでした: {exc}']
         if account:
             lines += ['', 'アカウント'] + account
+        # 出品を止めて寝かせている在庫の売り時(sell_timing.py、CEO 2026-12-21)
+        try:
+            import sell_timing
+            with sqlite3.connect(of.DB_PATH) as conn:
+                timing = sell_timing.summary_lines(conn, {r['asin']: r['fba_available'] for r in pipeline})
+        except Exception as exc:  # noqa: BLE001
+            timing = [f'・読めませんでした: {exc}']
+        if timing:
+            lines += ['', '売り時（出品していない在庫）'] + timing
     if not line_mode:
         lines += ['', '新しい動き'] + ([f'・{m}' for m in moved] or ['・なし'])
+    if not evening and heading == '朝':
+        # 売り方の示唆(sell_advice.py、CEO 2026-12-21。旧「価格(ドライラン)」の置き換え。価格は変えない)
+        try:
+            import sell_advice
+            with sqlite3.connect(of.DB_PATH) as conn:
+                advice = sell_advice.summary_lines(conn, pipeline)
+        except Exception as exc:  # noqa: BLE001
+            advice = [f'・読めませんでした: {exc}']
+        if advice:
+            lines += ['', '売り方の示唆（価格は変えていません）'] + advice
     if prices:
-        lines += ['', '価格（ドライラン・価格は変えていません）'] + prices
+        lines += ['', '価格の振り返り'] + prices
     return '\n'.join(lines), alerts_now
 
 

@@ -433,6 +433,14 @@ def init_ops_tables():
                 PRIMARY KEY (fetched_on, asin)
             );
 
+            -- カート価格の長い目での見方(buybox_trend.analyze。price_strategy.py fetch が毎朝、同じKeepaの取得から作る)
+            CREATE TABLE IF NOT EXISTS buybox_trend (
+                fetched_on TEXT NOT NULL,
+                asin TEXT NOT NULL,
+                data_json TEXT,
+                PRIMARY KEY (fetched_on, asin)
+            );
+
             -- 価格の提案(ドライラン。price_strategy.py propose が1日1回。価格は変更しない)。
             CREATE TABLE IF NOT EXISTS price_proposals (
                 proposed_on TEXT NOT NULL,

@@ -40,6 +40,9 @@ class TestDailyReport(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         inv = mock.patch.object(dr, '_fetch_fba_inventory', return_value=None)   # 本物のAPIを呼ばない
+        advice = mock.patch('sell_advice.evaluate', return_value=[])
+        advice.start()
+        self.addCleanup(advice.stop)
         inv.start()
         self.addCleanup(inv.stop)
 
