@@ -110,12 +110,13 @@ if __name__ == "__main__":
 
 
 class TestWaitForBudgetKeepsReserve(unittest.TestCase):
-    """CEO: 「常に10トークンぐらいは残して」— 検索ループは予備を残して待つ。"""
+    """CEO: 予備を40に増やし、残高が予備以上になるまで待つ(必要数は足さない・保証はしない)。"""
 
-    def test_waits_until_needed_plus_reserve_and_returns_spendable_budget(self):
-        balances = iter([12, 15, 21])
+    def test_waits_until_balance_reaches_reserve_and_returns_balance(self):
+        balances = iter([12, 30, 40])
         with patch.object(server, "get_token_status",
                           side_effect=lambda key: {"tokens_left": next(balances), "refill_rate_per_minute": 1}), \
              patch.object(server.time, "sleep") as sleep:
-            self.assertEqual(server._wait_for_budget("k", 11, 0), 11)   # 21 - 予備10
+            # 必要数(33)は待つ条件に足さない: 残高が予備(40)以上になれば進む
+            self.assertEqual(server._wait_for_budget("k", 33, 0), 40)
         self.assertEqual(sleep.call_count, 2)

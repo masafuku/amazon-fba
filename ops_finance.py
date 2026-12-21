@@ -433,6 +433,14 @@ def init_ops_tables():
                 PRIMARY KEY (fetched_on, asin)
             );
 
+            -- カート価格の長い目での見方(buybox_trend.analyze。price_strategy.py fetch が毎朝、同じKeepaの取得から作る)
+            CREATE TABLE IF NOT EXISTS buybox_trend (
+                fetched_on TEXT NOT NULL,
+                asin TEXT NOT NULL,
+                data_json TEXT,
+                PRIMARY KEY (fetched_on, asin)
+            );
+
             -- 価格の提案(ドライラン。price_strategy.py propose が1日1回。価格は変更しない)。
             CREATE TABLE IF NOT EXISTS price_proposals (
                 proposed_on TEXT NOT NULL,
@@ -644,6 +652,10 @@ _SHIPPING_COST_SCALE_FACTOR = _FORWARDER_QUOTE_COST_JPY / _EMS_RATE_AT_QUOTE_WEI
 # 通常関税（12.5％）が定義」)。商品のHSコード次第で実際の税率は変わりうるため
 # あくまで概算値。
 DEFAULT_IMPORT_DUTY_RATE = 0.125
+# 売れた商品・便の利益をドルで見るときの為替(円/ドル)。通知・まとめ・ダッシュボード・価格設定ツールはこれを使う。
+# CEO 2026-12-14: ¥150→¥157(米国税関の10〜11月の換算¥157.6より少し控えめ)。仕入れ候補の評価(Tier・ROI)は
+# 控えめに¥150のまま(calc_unit_profit の exchange_rate、config の USD_TO_JPY)。
+REPORTING_USD_JPY = 157.0
 # 国際送料(TNK経由・FedEx)。CEO 2026-11-15: $5前後の安い商品が送料抜きでS判定になっていたため、自動判定(Tier)にも
 # 送料を入れる(9/22・9/27の「送料0円」は見積もりが妥当でなかったため。今は第1便の実額がある)。
 # FedExは箱の実重量と容積重量(縦×横×高さcm÷5000)の大きいほうで請求され、第2・3便は容積で請求された
@@ -658,7 +670,7 @@ INTL_SHIP_RATE_JPY_PER_KG = 1100
 INTL_SHIP_PACKING_FACTOR = 1.2
 INTL_SHIP_VOLUMETRIC_DIVISOR = 5000
 # 重さも寸法も分からない商品の一律額: 第1便の実額 ¥10,017 ÷ 90個 ÷ ¥150 (pricing_rule.INTL_SHIPPING_USD と同じ)
-INTL_SHIPPING_PER_UNIT_USD = round(10017 / 90 / 150.0, 3)
+INTL_SHIPPING_PER_UNIT_USD = round(10017 / 90 / 150.0, 3)   # 仕入れ候補の評価にも使うので¥150のまま
 
 
 def estimate_intl_shipping_usd(weight_kg: float | None, dims_cm=None, exchange_rate: float = 150.0,
@@ -2288,6 +2300,34 @@ def new_agent_run_id() -> str:
     return f"agent-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
 
+def _load_measured_dims(asins) -> dict:
+    """asin -> 実測値のdict(weight_kg, dims_cm, weight_kg_sp_api, weight_estimated, measured_note, measured_before)。
+    agent_candidates で data_json に measured_note がある最新の行から取る。無ければ空。"""
+    asins = [a for a in asins if a]
+    if not asins:
+        return {}
+    out = {}
+    with sqlite3.connect(DB_PATH) as conn:
+        for i in range(0, len(asins), 500):
+            chunk = asins[i:i + 500]
+            rows = conn.execute(
+                f'SELECT asin, data_json FROM agent_candidates WHERE asin IN ({",".join("?" * len(chunk))}) '
+                "AND data_json LIKE '%measured_note%' ORDER BY created_at ASC, id ASC", chunk).fetchall()
+            for asin, data_json in rows:   # 古い順に見て、最後(最新)の行で上書き
+                try:
+                    d = json.loads(data_json)
+                except ValueError:
+                    continue
+                if not d.get('measured_note'):
+                    continue
+                out[asin] = {
+                    'weight_kg': d.get('weight_kg'), 'weight_kg_sp_api': d.get('weight_kg_sp_api'),
+                    'dims_cm': d.get('dims_cm'), 'weight_estimated': False,
+                    'measured_note': d.get('measured_note'), 'measured_before': d.get('measured_before'),
+                }
+    return out
+
+
 def persist_agent_run(
     category: str, evaluation: dict, run_id: str = None,
     source_type: str = 'keyword', seller_id: str = None,
@@ -2312,9 +2352,17 @@ def persist_agent_run(
     run_id = run_id or new_agent_run_id()
     created_at = datetime.now(timezone.utc).isoformat()
 
+    # CEOが実測した重さ・寸法(data_json に measured_note がある行)は、同じASINの新しい行にも引き継ぐ
+    # (2026-12-20、Keepa/Amazonの登録値で上書きしない)。
+    measured = _load_measured_dims({
+        item['asin'] for key in ('qualified', 'rejected') for item in evaluation.get(key, []) if item.get('asin')
+    })
+
     rows = []
     for qualified_flag, items in ((1, evaluation.get('qualified', [])), (0, evaluation.get('rejected', []))):
         for item in items:
+            if item.get('asin') in measured:
+                item = {**item, **measured[item['asin']]}
             rows.append((
                 run_id,
                 category,
@@ -2730,6 +2778,57 @@ def record_keyword_used(keyword: str, qualified_count: int = 0) -> None:
         )
 
 
+STRONG_PRIORITY_TIERS = ('S', 'A+', 'A-', 'B+')  # キーワードの成果として数えるランク
+KEYWORD_RECHECK_DAYS = 30        # この日数以内に評価したASINは、キーワード検索で再評価しない
+KEYWORD_STALE_RUNS = 5           # 直近この回数の検索で良い候補(S〜B+)が0なら自動で止める
+
+
+def recently_evaluated_asins(days: int = KEYWORD_RECHECK_DAYS) -> list:
+    """直近days日以内にagent_candidatesへ入ったASIN(経路は問わない)。
+    Product Finderは同じキーワードに毎回同じ上位を返すため、これを除外して
+    新しい商品だけを評価する(2026-12-11、同じ約30件を毎日見直していた問題)。"""
+    init_ops_tables()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            'SELECT DISTINCT asin FROM agent_candidates WHERE asin IS NOT NULL AND created_at >= ?',
+            (cutoff,),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def auto_pause_stale_keyword(keyword: str, runs: int = KEYWORD_STALE_RUNS) -> bool:
+    """そのキーワードの直近runs回のキーワード検索(完了分)で、S〜B+の候補が1件も
+    無ければ、プールのstatusをpausedにする。止めたらTrue。
+    履歴(times_used/total_qualified)は残るので、set_keyword_statusで再開できる。"""
+    init_ops_tables()
+    with sqlite3.connect(DB_PATH) as conn:
+        run_ids = [r[0] for r in conn.execute(
+            """
+            SELECT run_id FROM agent_runs
+            WHERE keyword = ? AND COALESCE(source_type, 'keyword') = 'keyword'
+              AND COALESCE(status, 'completed') = 'completed' AND COALESCE(error, '') = ''
+            ORDER BY started_at DESC LIMIT ?
+            """,
+            (keyword, runs),
+        ).fetchall()]
+        if len(run_ids) < runs:
+            return False
+        placeholders = ','.join('?' * len(run_ids))
+        strong = conn.execute(
+            f"SELECT COUNT(*) FROM agent_candidates WHERE run_id IN ({placeholders}) "
+            f"AND priority_tier IN ({','.join('?' * len(STRONG_PRIORITY_TIERS))})",
+            (*run_ids, *STRONG_PRIORITY_TIERS),
+        ).fetchone()[0]
+        if strong:
+            return False
+        cur = conn.execute(
+            "UPDATE keyword_pool SET status = 'paused' WHERE keyword = ? AND status = 'active'",
+            (keyword,),
+        )
+    return cur.rowcount > 0
+
+
 def set_keyword_status(keyword: str, status: str) -> bool:
     """キーワードプール内の1件のstatusを変更する(active/paused)。
     Amazonの大分類名など「検索語として機能しない」ことが分かったキーワードを
@@ -2806,7 +2905,9 @@ def add_sellers(seller_ids, source: str, seed_asin: str = None, seed_keyword: st
 
 def pick_next_seller() -> tuple[str, int] | tuple[None, None]:
     """次にマイニングするセラーを選ぶ。一度も調べていないものを優先し、
-    次に最後に調べてから時間が経っているものを優先する。
+    次に過去に合格候補を出したセラー(total_qualified>0)、その中で最後に
+    調べてから時間が経っているものを優先する(CEO 2026-12-11: 当たりの出た
+    セラーを優先して再訪する。再訪時は評価済みASINを飛ばして奥へ進む)。
     戻り値: (seller_id, times_mined)。プールが空の場合は (None, None)
     (呼び出し側でスキップする)。times_mined は呼び出し側が「同じセラーを
     何度も調べ済みなら深く掘る」判断(deep re-mine)に使う。
@@ -2817,7 +2918,8 @@ def pick_next_seller() -> tuple[str, int] | tuple[None, None]:
             '''
             SELECT seller_id, times_mined FROM seller_pool
             WHERE status = 'active'
-            ORDER BY times_mined ASC, COALESCE(last_mined_at, '') ASC
+            ORDER BY (times_mined = 0) DESC, (COALESCE(total_qualified, 0) > 0) DESC,
+                     COALESCE(last_mined_at, '') ASC
             LIMIT 1
             '''
         ).fetchone()
@@ -3103,7 +3205,7 @@ SHIPMENT_INTL_COSTS_DDL = '''
 '''
 
 
-def get_shipment_pnl(usd_to_jpy: float = 150.0) -> list:
+def get_shipment_pnl(usd_to_jpy: float = REPORTING_USD_JPY) -> list:
     """FBA納品便(sp_inbound_shipments)ごとのP&L概算。発送済みの便だけが対象
     (作成中・発送前・取消の納品プランは、原価も売上の割り当ても含めない)。
 
@@ -3601,7 +3703,7 @@ def _estimated_fees_by_order(conn, since: str, actual_order_ids) -> dict:
     return estimated
 
 
-def compute_finance_summary(days: int = 30, usd_to_jpy: float = 150.0) -> dict:
+def compute_finance_summary(days: int = 30, usd_to_jpy: float = REPORTING_USD_JPY) -> dict:
     """収支ページ用の集計。売上(sp_orders)・COGS(jp_purchase_records、ASINごと
     直近仕入単価)・実手数料(sp_financial_events)・固定費(fixed_costs月額)・
     純利益・固定費カバー率を返す。SP-API/Gmail未設定でsp_orders等が空でも
@@ -3701,7 +3803,7 @@ def compute_finance_summary(days: int = 30, usd_to_jpy: float = 150.0) -> dict:
     }
 
 
-def get_per_product_pnl(days: int = 30, usd_to_jpy: float = 150.0) -> list:
+def get_per_product_pnl(days: int = 30, usd_to_jpy: float = REPORTING_USD_JPY) -> list:
     """商品(ASIN)ごとのP&L。sp_order_items(数量・売上)、sp_financial_events(手数料、
     order_id経由でASINへ配賦)、jp_purchase_records(原価)をASIN単位に集計して返す。
     1注文に複数ASINが含まれる場合、その注文の手数料合計を数量按分でASINごとに配る
@@ -3791,7 +3893,36 @@ MIN_IN_STOCK_DAYS = 7  # 在庫があった日数がこれ未満だと販売ペ�
 
 
 def in_stock_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
-    """ASINごとに、since〜today(両端含む)のうちFBAに販売可能在庫があった日数。
+    """ASINごとに、since〜today(両端含む)のうちFBAに販売可能在庫があった日数。区間は in_stock_intervals_by_asin。"""
+    return {asin: sum((end - begin).days + 1 for begin, end in iv)
+            for asin, iv in in_stock_intervals_by_asin(conn, since, today).items()}
+
+
+def buyable_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
+    """ASINごとに、購入可能だった日(ISO日付の集合)。= FBAに販売可能在庫があり(in_stock_intervals_by_asin)、
+    かつ出品が有効だった日。出品の有無は毎日の価格の記録(price_snapshots、2026-11-10から)で見る:
+    記録を取った日に、そのASINの価格付きの行が無ければ出品停止中(サンスターの件で止めた期間など)とみなす。
+    記録の無い日(11/9以前・取り損ねた日)は在庫だけで判断する。売れるペースの分母と分子に使う(CEO 2026-12-07)。"""
+    snap_days = {d for (d,) in conn.execute('SELECT DISTINCT snapshot_on FROM price_snapshots')}
+    listed: dict = {}
+    for d, asin in conn.execute('SELECT snapshot_on, asin FROM price_snapshots WHERE our_price IS NOT NULL'):
+        listed.setdefault(asin, set()).add(d)
+    out = {}
+    for asin, iv in in_stock_intervals_by_asin(conn, since, today).items():
+        days = set()
+        for begin, end in iv:
+            d = begin
+            while d <= end:
+                ds = d.isoformat()
+                if ds not in snap_days or ds in listed.get(asin, ()):
+                    days.add(ds)
+                d += timedelta(days=1)
+        out[asin] = days
+    return out
+
+
+def in_stock_intervals_by_asin(conn: sqlite3.Connection, since: str, today: str) -> dict:
+    """ASINごとに、since〜todayのうちFBAに販売可能在庫があった期間 [(開始日, 終了日)](両端含む、date)。
     在庫切れの期間で割ると販売ペースが低く出る(=在庫日数が長く出る)ので、販売ペースはこの日数で割る。
 
     根拠はstock_ledgerが記録するfba_in_stock/fba_stock_outイベント。ただし:
@@ -3843,9 +3974,8 @@ def in_stock_days_by_asin(conn: sqlite3.Connection, since: str, today: str) -> d
                 start = None
         if start is not None:
             intervals.append((start, today_d if current.get(asin) else last_sale.get(asin, today_d)))
-        result[asin] = sum(
-            max((min(end, today_d) - max(begin, since_d)).days + 1, 0) for begin, end in intervals
-        )
+        result[asin] = [(max(begin, since_d), min(end, today_d)) for begin, end in intervals
+                        if min(end, today_d) >= max(begin, since_d)]
     return result
 
 

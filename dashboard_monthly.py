@@ -24,7 +24,8 @@ def _unit_costs(ctx: dict, usd_jpy: float, cost_tax: float, duty_rate: float) ->
     for r in ctx['item_rows']:
         if r['cid']:
             c = (r['cost_jpy'] or 0) / usd_jpy
-            out[(r['n'], r['asin'])] = (c * cost_tax, ctx['intl_est'], c * duty_rate)
+            rate = duty_rate(r['asin']) if callable(duty_rate) else duty_rate   # 原産国別(callable)か一律の率
+            out[(r['n'], r['asin'])] = (c * cost_tax, ctx['intl_est'], c * rate)
     return out
 
 

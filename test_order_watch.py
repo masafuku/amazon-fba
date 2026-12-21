@@ -26,6 +26,9 @@ class TestOrderWatch(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patch = mock.patch.object(ops_finance, 'DB_PATH', Path(self.tmp.name) / 't.sqlite3')
         self.patch.start()
+        fx = mock.patch('pricing_rule.EXCHANGE_RATE', 150.0)   # 期待値は¥150で計算してある
+        fx.start()
+        self.addCleanup(fx.stop)
         ops_finance.init_ops_tables()
         self.sent = []
         self.orders = []
@@ -36,6 +39,8 @@ class TestOrderWatch(unittest.TestCase):
             ('fetch_orders', lambda since: self.orders),
             ('fetch_items', lambda order_id: self.items.get(order_id, [item()])),
             ('fetch_live_fulfillable', lambda sku: self.live.get(sku)),
+            ('fetch_fees', lambda asin, price: None),   # 本物のAPIは呼ばない(手数料が要るテストは個別に差し替える)
+            ('_ship_table', lambda: {}),
         ]:
             p = mock.patch.object(order_watch, name, value)
             p.start()
@@ -90,7 +95,7 @@ class TestOrderWatch(unittest.TestCase):
             self.run_watch()
         self.assertEqual(self.sent[0], '【売れた 10/26 02:01】Sanrio FriXion Ball Knock Set ×2 予定$13.98')
 
-    def test_profit_is_shown_without_international_shipping(self):
+    def test_breakdown_line_shows_payout_cost_duty_shipping_and_both_profits(self):
         import sqlite3
         with sqlite3.connect(ops_finance.DB_PATH) as conn:
             conn.execute("INSERT INTO jp_purchase_records (asin, quantity, amount_jpy) VALUES ('B0FKTF2XVZ', 10, 7150)")
@@ -98,11 +103,23 @@ class TestOrderWatch(unittest.TestCase):
         self.run_watch()
         self.orders.append(order('A-2', 'Unshipped'))
         self.items = {'A-2': [item(qty=2, price='29.78')]}
+        with mock.patch.object(order_watch, 'fetch_fees', return_value=6.0), \
+                mock.patch.object(order_watch, '_shipping_usd', return_value=0.5):
+            self.run_watch()
+        # 2個分: 手取り (14.89-6.00)*2 = 17.78、仕入れ 715*1.1*2 = ¥1,573、関税 715/150*0.125*2 = 1.19、送料 0.5*2 = 1.00
+        # 利益 17.78 - 1573/150 - 1.19 = 6.10、送料後 5.10
+        first, second = self.sent[0].split('\n')
+        self.assertTrue(first.startswith('【売れた 10/26 02:01】Sanrio FriXion Ball Knock Set ×2 $29.78'))
+        self.assertEqual(second, '手取$17.78 仕入¥1,573 関税$1.19 送料$1.00 → 利益$6.10(送料後$5.10)')
+
+    def test_breakdown_without_cost_shows_payout_only(self):
+        self.orders = [order('A-1', 'Shipped')]
+        self.run_watch()
+        self.orders.append(order('A-2', 'Unshipped'))
+        self.items = {'A-2': [item(price='14.89')]}
         with mock.patch.object(order_watch, 'fetch_fees', return_value=6.0):
             self.run_watch()
-        # 原価は税込(CEO 2026-11-16)。1個: 14.89 - 6.00 - (715*1.1/150)*1.125 = 2.99 → 2個で 5.98
-        # 残り在庫は売れた通知の末尾に付く(別のテストで確認)。ここでは利益までを見る
-        self.assertTrue(self.sent[0].startswith('【売れた 10/26 02:01】Sanrio FriXion Ball Knock Set ×2 $29.78 利益$5.98'))
+        self.assertTrue(self.sent[0].endswith('\n手取$8.89 仕入-(原価なし)'))
 
     def test_sold_message_ends_with_remaining_stock_but_cancel_does_not(self):
         self.orders = [order('A-1', 'Shipped')]

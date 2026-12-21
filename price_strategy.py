@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 import ops_finance as of
 import price_review as prv
+import buybox_trend
 import stock_ledger
 
 CLEAR_DAYS = 7            # 値上げ先より安い他社在庫が、市場のこの日数分以内なら値上げ
@@ -45,6 +46,8 @@ LOW_STOCK_UNITS = 10      # 在庫がこれ未満なら値下げしない
 MAX_CUT = 0.10            # 1回の値下げ幅の上限
 NO_SALE_DAYS = 14         # 在庫ありでこの日数売れなければ「売れない」とみなす
 KEEPA_TOKENS_PER_ASIN = 11
+# 競合取得は1商品ずつ(2026-12-06 CEO)。予備を割り込む量を1回あたり11に抑える
+FETCH_BATCH_SIZE = 1
 FETCH_STATE_KEY = 'competitor_fetched_on_jst'
 JST = timezone(timedelta(hours=9))
 ALREADY_FETCHED_EXIT = 10   # fetch --once-per-day で今日の分が取得済みのときの終了コード(検索ループが見る)
@@ -89,7 +92,7 @@ def decide(cur_min: float, cur_price: float | None, layers: list, monthly_sold: 
         return keep(f"在庫{stock}個(約{cover:.0f}日分)だが、値下げしても見込み利益が増えない")
 
     best = None
-    for price, sellers, units in layers:
+    for price, sellers, units, *_ in layers:
         target = round(min(price - 0.01, cur_min * (1 + MAX_RAISE)), 2)
         if target <= cur_min + 0.005:
             continue
@@ -125,9 +128,14 @@ def _offer_layers(product: dict, my_seller_id: str) -> list:
             continue
         price = round(csv[-2] / 100 + (csv[-1] / 100 if csv[-1] > 0 else 0), 2)
         stock = offer.get("stockCSV") or []
-        layer = layers.setdefault(price, [price, 0, 0])
+        # [価格, 出品者数, 在庫, FBAの出品者数, FBAの在庫](後ろ2つは 2026-12-22 から。FBMは配達が遅く競合になりにくい)
+        layer = layers.setdefault(price, [price, 0, 0, 0, 0])
+        units = stock[-1] if len(stock) >= 2 else 0
         layer[1] += 1
-        layer[2] += stock[-1] if len(stock) >= 2 else 0
+        layer[2] += units
+        if offer.get("isFBA"):
+            layer[3] += 1
+            layer[4] += units
     return [layers[p] for p in sorted(layers)]
 
 
@@ -161,15 +169,24 @@ def fetch() -> list:
     asins = sorted(a for a, r in _stock_rows().items() if r['total'] > 0 and not a.startswith('('))
     today = datetime.now(timezone.utc).date().isoformat()
     done = []
-    for i in range(0, len(asins), 3):
-        batch = asins[i:i + 3]
-        # 検索ループと同じく、手動の調査用の予備(TOKEN_RESERVE)は残す
-        while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < KEEPA_TOKENS_PER_ASIN * len(batch) + TOKEN_RESERVE:
+    for i in range(0, len(asins), FETCH_BATCH_SIZE):
+        batch = asins[i:i + FETCH_BATCH_SIZE]
+        # 検索ループと同じく、残高が予備(TOKEN_RESERVE)以上になるまで待ってから取る(必要数は足さない)
+        while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < TOKEN_RESERVE:
             time.sleep(60)
-        for p in k.get_products(keepa_settings.keepa_api_key, 'US', asins=batch, offers_limit=20, include_stock=True):
+        # history=1・stats=365 はトークンが増えない(12/22 確認: 1商品8トークンで従来と同じ)。カート価格の長い目での見方に使う
+        for p in k.get_products(keepa_settings.keepa_api_key, 'US', asins=batch, stats_days=365, history=True,
+                                offers_limit=20, include_stock=True):
+            try:
+                trend = buybox_trend.analyze(p)
+            except Exception:  # noqa: BLE001
+                trend = None
             with sqlite3.connect(of.DB_PATH) as conn:
                 conn.execute('INSERT OR REPLACE INTO competitor_layers (fetched_on, asin, monthly_sold, layers_json) VALUES (?, ?, ?, ?)',
                              (today, p['asin'], p.get('monthlySold'), json.dumps(_offer_layers(p, sp_settings.seller_id))))
+                if trend:
+                    conn.execute('INSERT OR REPLACE INTO buybox_trend (fetched_on, asin, data_json) VALUES (?, ?, ?)',
+                                 (today, p['asin'], json.dumps(trend)))
             done.append(p['asin'])
     with sqlite3.connect(of.DB_PATH) as conn:
         stock_ledger._set_state(conn, FETCH_STATE_KEY, _jst_today())
@@ -197,9 +214,9 @@ def propose(fee_fn=None) -> list:
                 continue
             monthly, lay = layers[asin]
             p = decide(min_price, price, lay, monthly, row['total'], row['sold_30d'], row['in_stock_days'],
-                       lambda x: prv.unit_profit(x, fee_fn(asin, x), costs.get(asin)))
-            profit_now = prv.unit_profit(min_price, fee_fn(asin, min_price), costs.get(asin))
-            profit_target = prv.unit_profit(p['target'], fee_fn(asin, p['target']), costs.get(asin)) if p['target'] else None
+                       lambda x: prv.unit_profit(x, fee_fn(asin, x), costs.get(asin), asin=asin))
+            profit_now = prv.unit_profit(min_price, fee_fn(asin, min_price), costs.get(asin), asin=asin)
+            profit_target = prv.unit_profit(p['target'], fee_fn(asin, p['target']), costs.get(asin), asin=asin) if p['target'] else None
             conn.execute(
                 '''INSERT OR REPLACE INTO price_proposals
                    (proposed_on, sku, asin, action, current_min, target, profit_now, profit_target, reason)

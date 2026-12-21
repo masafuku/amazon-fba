@@ -95,6 +95,7 @@ from ops_finance import (
     PRIORITY_TIER_SQL_ORDER,
     add_keywords,
     add_sellers,
+    auto_pause_stale_keyword,
     evaluate_mcp_candidates,
     init_ops_tables,
     list_keyword_pool,
@@ -104,8 +105,11 @@ from ops_finance import (
     persist_agent_run,
     pick_next_keyword,
     pick_next_seller,
+    recently_evaluated_asins,
+    KEYWORD_RECHECK_DAYS,
     record_keyword_used,
     record_seller_mined,
+    STRONG_PRIORITY_TIERS,
     seed_keyword_pool_from_favorites,
     set_seller_status,
 )
@@ -233,6 +237,7 @@ def _expand_from_one_seller(
         seller_result = expand_from_seller(
             seller_id=seller_id, max_candidates=max_candidates,
             price_diff_min=0.30, price_volatility_max=None, wait_for_tokens=wait_for_tokens,
+            exclude_asins=recently_evaluated_asins(),
         )
     except KeepaError as exc:
         print(f"[WARN] セラー出品の評価に失敗しました: {exc}")
@@ -255,6 +260,8 @@ def _expand_from_one_seller(
         return None
 
     seller_name = seller_result.get("seller_name") or seller_id
+    if seller_result.get("excluded"):
+        print(f"[INFO] 直近{KEYWORD_RECHECK_DAYS}日に評価済みの{seller_result['excluded']}件を飛ばしました。")
     seller_evaluation = evaluate_mcp_candidates(seller_result)
     qualified_count = len(seller_evaluation["qualified"])
     print(f"[INFO] セラー「{seller_name}」の出品: {seller_result.get('evaluated', 0)}件評価 / "
@@ -465,9 +472,15 @@ def run_daily_scan(
         search_params["price_min"] = price_min
     if price_max is not None:
         search_params["price_max"] = price_max
+    if keyword_from_pool:
+        # 同じキーワードにFinderは毎回同じ上位を返すので、最近評価した商品は飛ばして
+        # 新しい商品だけを評価する(2026-12-11)。
+        search_params["exclude_asins"] = recently_evaluated_asins()
     mcp_result = find_arbitrage_candidates(
         keyword=keyword, category_id=category_id, wait_for_tokens=wait_for_tokens, **search_params
     )
+    if mcp_result.get("excluded"):
+        print(f"[INFO] 最近評価済みのため飛ばした商品: {mcp_result['excluded']}件")
 
     if mcp_result.get("error"):
         print(f"[ERROR] MCP検索失敗: {mcp_result['error']}")
@@ -507,7 +520,12 @@ def run_daily_scan(
     print(f"[INFO] 「エージェント」ページ用に保存しました (run_id={run_id})。ダッシュボードで確認できます。")
 
     if keyword_from_pool:
-        record_keyword_used(keyword, qualified_count=len(evaluation["qualified"]))
+        # キーワードの成果は「新しく見つかったS〜B+」だけを数える(C+以下や、
+        # 同じ商品の再評価は数えない)。直近の検索で成果が続けて0なら自動で止める。
+        strong = [c for c in evaluation["qualified"] if c.get("priority_tier") in STRONG_PRIORITY_TIERS]
+        record_keyword_used(keyword, qualified_count=len(strong))
+        if auto_pause_stale_keyword(keyword):
+            print(f"[INFO] キーワード {keyword!r} は直近の検索で良い候補が続けて0件のため、自動で停止しました。")
 
     # 即時のLINE通知はしない(CEOの希望: 1日の候補は朝8時・夜8時に
     # send_daily_digest.py がまとめて通知する)。ここでは結果をDBに

@@ -16,6 +16,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+# 収支・便の利益をドルで見るときの為替(円/ドル)。ops_finance.REPORTING_USD_JPY と同じ値にする
+# (このサーバーは ops_finance を import しない設計のため二重に持つ)。CEO 2026-12-14: ¥150→¥157
+USD_JPY = 157.0
+
 # このスクリプトはOS環境変数だけを見ており、リポジトリルートの .env を
 # 自動では読み込んでいなかった(KEEPA_API_KEY等をシェルでexportしていないと
 # 動かない状態だった)。「python3 sqlite_api_server.py」をREADME通りシステムの
@@ -1610,7 +1614,7 @@ def _estimated_fees_by_order(conn, since, actual_order_ids):
     return estimated
 
 
-def load_finance_summary(days: int = 30, usd_to_jpy: float = 150.0):
+def load_finance_summary(days: int = 30, usd_to_jpy: float = USD_JPY):
     """収支ページ用の集計。ops_finance.pyのcompute_finance_summary()と同一ロジック
     (二つのPythonエントリポイントはお互いをimportしないという既存方針のため、
     ここにも複製する)。SP-API/Gmail未設定でデータが0件でも例外を投げず0埋めで返す。"""
@@ -1863,7 +1867,7 @@ def load_sp_orders(days: int = 30, limit: int = 100):
     ]
 
 
-def load_finance_products(days: int = 30, usd_to_jpy: float = 150.0):
+def load_finance_products(days: int = 30, usd_to_jpy: float = USD_JPY):
     """商品(ASIN)ごとのP&L。ops_finance.pyのget_per_product_pnl()と同一ロジック
     (二つのPythonエントリポイントはお互いをimportしないという既存方針のため、
     ここにも複製する)。"""
@@ -2062,7 +2066,7 @@ def load_plan_comparison():
     return {'plans': plans, 'shipTrend': trend, 'generatedAt': generated}
 
 
-def load_finance_shipments(usd_to_jpy: float = 150.0):
+def load_finance_shipments(usd_to_jpy: float = USD_JPY):
     """FBA納品便(sp_inbound_shipments)ごとのP&L概算。ops_finance.pyのget_shipment_pnl()
     と同一ロジック(二つのPythonエントリポイントはお互いをimportしないという既存方針
     のため、ここにも複製する)。売上はFIFO近似(正確なロット追跡はできない)。"""

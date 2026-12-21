@@ -39,14 +39,16 @@ BUY_BOX_SHIFT = 0.05      # Buy Box平均がこれ以上動いたら「競合の
 
 
 def unit_profit(price: float, fees: dict, cost_jpy: float | None, shipping: bool = True,
-                tax_included: bool = False) -> float | None:
+                tax_included: bool = False, asin: str | None = None) -> float | None:
     """1個の利益(USD)。式は market_prices.roi_rows と同じ(原価は仕入れ金額の平均、物流費・関税は pricing_rule の定数)。
-    LINEのまとめ用(CEO 2026-11-16): shipping=False で国際送料を引かない、tax_included=True で原価を税込にする。"""
+    LINEのまとめ用(CEO 2026-11-16): shipping=False で国際送料を引かない、tax_included=True で原価を税込にする。
+    関税は原産国別(asin が中国製なら33%、pricing_rule.duty_rate。CEO 2026-12-12)で、税抜の仕入れ値にかける。"""
     if price is None or not cost_jpy:
         return None
     cost_usd = cost_jpy * (pr.JP_CONSUMPTION_TAX_FACTOR if tax_included else 1.0) / pr.EXCHANGE_RATE
     intl = pr.INTL_SHIPPING_USD if shipping else 0.0
-    return round(price - fees["total"] - intl - cost_usd * pr.IMPORT_DUTY_RATE - cost_usd, 2)
+    duty = cost_jpy / pr.EXCHANGE_RATE * pr.duty_rate(asin)
+    return round(price - fees["total"] - intl - duty - cost_usd, 2)
 
 
 def _costs(conn: sqlite3.Connection) -> dict:
@@ -102,8 +104,8 @@ def record_change(conn: sqlite3.Connection, sku: str, asin: str, changed_on: str
                   old_min, new_min, fee_fn, reason: str | None = None) -> bool:
     """変更を1件記録する。同じSKU・同じ日の変更は1件だけ(2回目は無視)。"""
     cost = _costs(conn).get(asin)
-    old_profit = unit_profit(old_price, fee_fn(asin, old_price), cost) if old_price is not None else None
-    new_profit = unit_profit(new_price, fee_fn(asin, new_price), cost) if new_price is not None else None
+    old_profit = unit_profit(old_price, fee_fn(asin, old_price), cost, asin=asin) if old_price is not None else None
+    new_profit = unit_profit(new_price, fee_fn(asin, new_price), cost, asin=asin) if new_price is not None else None
     cur = conn.execute(
         '''INSERT OR IGNORE INTO price_changes
            (sku, asin, changed_on, old_price, new_price, old_min, new_min, old_unit_profit, new_unit_profit, reason, recorded_at)

@@ -84,6 +84,11 @@ PRICE_FETCH_START_JST="${PRICE_FETCH_START_JST:-4}"
 PRICE_FETCH_END_JST="${PRICE_FETCH_END_JST:-8}"
 SELLER_MINING_MAX_CANDIDATES="${SELLER_MINING_MAX_CANDIDATES:-10}"
 
+# 日中(夜間枠以外)もN回に1回はセラーマイニングにする(CEO 2026-12-11: 直近30日の
+# 当たり率がキーワード0.5%に対しセラー2.6%のため配分を増やす)。2なら交互、0で無効
+# (=日中はキーワード検索のみ、従来通り)。
+SELLER_MINING_DAY_EVERY="${SELLER_MINING_DAY_EVERY:-2}"
+
 LOG_DIR="$REPO_ROOT/logs"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/run_all_day.log"
@@ -134,7 +139,8 @@ get_mode_override() {
 }
 
 log "[INFO] run_all_day.sh 開始 (MAX_CANDIDATES=$MAX_CANDIDATES, "\
-"SELLER_MINING_NIGHT_JST=${SELLER_MINING_NIGHT_START_JST}-${SELLER_MINING_NIGHT_END_JST}, PID=$$)"
+"SELLER_MINING_NIGHT_JST=${SELLER_MINING_NIGHT_START_JST}-${SELLER_MINING_NIGHT_END_JST}, "\
+"SELLER_MINING_DAY_EVERY=${SELLER_MINING_DAY_EVERY}, PID=$$)"
 log "[INFO] 追加引数: $*"
 
 cycle=0
@@ -168,6 +174,8 @@ while [ "$running" -eq 1 ]; do
     use_seller_mining=0; mode_reason="手動固定"
   elif is_seller_mining_hour; then
     use_seller_mining=1; mode_reason="自動スケジュール"
+  elif [ "$SELLER_MINING_DAY_EVERY" -gt 0 ] && [ $((cycle % SELLER_MINING_DAY_EVERY)) -eq 0 ]; then
+    use_seller_mining=1; mode_reason="日中の${SELLER_MINING_DAY_EVERY}回に1回"
   else
     use_seller_mining=0; mode_reason="自動スケジュール"
   fi

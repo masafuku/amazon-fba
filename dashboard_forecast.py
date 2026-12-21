@@ -29,11 +29,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import ops_finance as of
+import pricing_rule as prule   # 関税率は原産国別(中国製33%・その他12.5%)
 
-USD_JPY = 150.0
+USD_JPY = of.REPORTING_USD_JPY  # 為替(CEO 2026-12-14: ¥157)。ops_finance に1か所
 DUTY_RATE = 0.125
 COST_TAX = of.JP_COST_TAX_FACTOR   # 原価は税込で数える(関税は税抜の12.5%)
-REFERRAL = 0.15
+REFERRAL = 0.15 * 1.1   # 販売手数料15%+日本の消費税10%(実際の決済と一致、2026-12-14)
 ELASTICITY = 3.0
 BAND = (0.5, 1.5)
 ABOVE_BB = 0.3      # カート価格より2%以上高いと、カートをほぼ取れないので売れるペースを0.3倍とみなす(仮定)
@@ -69,7 +70,7 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
     targets = ctx['targets']
     if pre_shipping:
         targets = {k: {**v, 'profit_usd': round(v['profit_usd'] + (v.get('ship_usd') or 0), 2)} for k, v in targets.items()}
-    duty_rate = 0.0 if pre_shipping else DUTY_RATE
+    duty_rate = (lambda asin: 0.0) if pre_shipping else prule.duty_rate   # 原産国別
     events = ctx['events']
     fees = ctx['fees']
     intl_unit = 0.0 if pre_shipping else ctx['intl_est']
@@ -79,8 +80,10 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
     conn = sqlite3.connect(of.DB_PATH)
     our_by_day, bb_by_day = defaultdict(dict), defaultdict(dict)   # ASIN -> {日付: 価格}
     try:
-        for asin, sku, day, our, bbv in conn.execute(
-                'SELECT asin, sku, snapshot_on, our_price, buy_box_usd FROM price_snapshots ORDER BY snapshot_on'):
+        from daily_report import effective_price
+        for asin, sku, day, our, bbv, low in conn.execute(
+                'SELECT asin, sku, snapshot_on, our_price, buy_box_usd, min_price FROM price_snapshots ORDER BY snapshot_on'):
+            our = effective_price(our, low, bbv)   # 自動価格設定で実際に出ていた価格(出品の価格のままではない)
             main_sku, _ = ctx['price_of'](asin)
             if our is not None and (sku == main_sku or day not in our_by_day[asin]):
                 our_by_day[asin][day] = ctx['capped'](sku, our)
@@ -113,7 +116,7 @@ def compute(ctx: dict, meta: dict, pre_shipping: bool = False) -> dict:
     def breakeven_price(asin):
         p0, f0 = base.get(asin, (None, None))
         c = cost_unit[asin]
-        need = c + intl_unit + c / COST_TAX * duty_rate   # 関税は税抜の原価に対して
+        need = c + intl_unit + c / COST_TAX * duty_rate(asin)   # 関税は税抜の原価に対して
         if p0 is None or f0 is None:
             return need / 0.55
         return (need + f0 - REFERRAL * p0) / (1 - REFERRAL)
@@ -354,12 +357,15 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
     profit = 売れた分だけの利益(手取り − 原価 − 国際送料・関税。1個ずつ)。cash = 便ごとの累計利益(ship_trend)の合計で、
     発送した分の原価・送料を全部引いた「投下コスト込み」。"""
     from dashboard_snapshot import COST_TAX, DUTY_RATE, USD_JPY
-    unit, unit_pre = {}, {}
+    unit, unit_pre, act = {}, {}, {}
     for r in ctx['item_rows']:
         if r['cid']:
             c = (r['cost_jpy'] or 0) / USD_JPY
             unit_pre[(r['n'], r['asin'])] = c * COST_TAX   # 送料前の利益用(国際送料・関税を引かない。AWS側の定義)
-            unit[(r['n'], r['asin'])] = c * COST_TAX + ctx['intl_est'] + c * DUTY_RATE   # ストックの表と同じ見積もり(1個$0.742＋原価の12.5%)
+            unit[(r['n'], r['asin'])] = c * COST_TAX + ctx['intl_est'] + c * prule.duty_rate(r['asin'])   # ストックの表と同じ見積もり(1個$0.742＋原価の関税、原産国別)
+        if r.get('sent'):
+            # 朝のまとめの累積用(CEO 2026-12-15): 1個あたりの仕入れ(税込)と、便の実際の送料・関税(実額が来た便は実額)
+            act[(r['n'], r['asin'])] = (r['cost_usd'] / r['sent'], r['ship_usd'] / r['sent'])
     day = defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])   # 個数, 売上, 手取り, 利益(送料後), 利益(送料前)
     for a in ctx['alloc']:
         if not a['date']:
@@ -377,7 +383,18 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
     first = min([k for k in day] + [k for v in cash_by.values() for k in v], default=None)
     if not first:
         return []
-    out, cs, cp, cpp = [], 0.0, 0.0, 0.0
+    out, cs, cp, cpp, cn, cq = [], 0.0, 0.0, 0.0, 0.0, 0
+    sold_act = defaultdict(lambda: [0.0, 0.0])   # 日ごとの 仕入れ・利益(売れた分、実際の送料・関税で)
+    for a in ctx['alloc']:
+        if a['date']:
+            g, sh = act.get((a['n'], a['asin']), (0.0, 0.0))
+            x = sold_act[a['date']]
+            x[0] += a['qty'] * g
+            x[1] += a['net'] - a['qty'] * (g + sh)
+    # 支払い = 発送した便の仕入れ+送料+関税(便の最初の実績日から数える)。回収 = cash + 支払い(手取り+補填)
+    paid_of = {s['ship']: (s['cost_usd'] or 0) + (s['intl_usd'] or 0) for s in ctx.get('shipments_out', []) if s.get('profit_now') != ''}
+    ship_from = {k: min(v) for k, v in cash_by.items()}
+    cg = cpa = 0.0
     cur, end = d(first), d(ctx['today'])
     while cur <= end:
         ds = cur.isoformat()
@@ -385,9 +402,15 @@ def build_sales_trend(ctx: dict, ship_trend: list) -> list:
         cs += rev
         cp += pr
         cpp += pre
+        cn += net
+        cq += q
+        g, pa = sold_act.get(ds, (0.0, 0.0))
+        cg, cpa = cg + g, cpa + pa
         cash = sum(v[max(k for k in v if k <= ds)] for v in cash_by.values() if any(k <= ds for k in v))
+        paid = sum(v for k, v in paid_of.items() if ship_from.get(k, '9999') <= ds)
         out.append(dict(date=ds, qty=q, sales=r2(rev), profit=r2(pr), cum_sales=r2(cs), cum_profit=r2(cp), cum_cash=r2(cash),
-                        profit_pre=r2(pre), cum_profit_pre=r2(cpp)))
+                        profit_pre=r2(pre), cum_profit_pre=r2(cpp), cum_qty=cq,
+                        cum_goods=r2(cg), cum_profit_act=r2(cpa), cum_paid=r2(paid), cum_recovered=r2(cash + paid)))
         cur += timedelta(days=1)
     return out
 

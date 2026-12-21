@@ -4,7 +4,8 @@
 Amazonの標準メール通知は、FBAの場合「出荷した後に2時間ごとにまとめて」届くだけで、売れた直後には来ない。
 そのため注文そのものをポーリングして、売れた直後(最大5分遅れ)に気づけるようにする。保留中(支払い確認待ち)の注文も、
 注文の数分後にはAPIに出る。通知は商品名・販売価格・利益・時間の短い文(注文番号は載せない)。保留中は価格が未確定なので、現在の出品価格を「予定$」で出す。
-利益 = 販売価格 − Amazonの手数料(その価格での見積もり) − 仕入れ原価(税込、CEO 2026-11-16) − 関税。国際送料は引かない(CEO 2026-11-11)。原価が無い商品は利益を出さない。
+2行目に 手取り(販売価格−Amazonの手数料の見積もり)・仕入れ(税込円、CEO 2026-11-16)・関税・送料(便の国際送料を重さで按分し、売れた在庫の便の値)と、
+利益(送料前)・送料後の利益を書く(CEO 2026-12-14。11/11の「国際送料は引かない」は送料前の利益として残す)。原価が無い商品は手取りだけ。
 
 使い方(AWSで実行):
     order_watch.py --dry-run     # 検索と通知文の表示だけ(LINEは送らない。状態も更新しない)
@@ -145,30 +146,68 @@ def _unit_cost_jpy(asin: str | None) -> float | None:
     return row[0] if row and row[0] else None
 
 
-def _profit_text(item: dict, unit_price: float, qty: int) -> str:
-    """「 利益$3.25」。国際送料は引かない。原価か手数料が取れないときは出さない。"""
-    cost = _unit_cost_jpy(item.get('ASIN'))
-    fees = fetch_fees(item['ASIN'], unit_price) if cost else None
+_SHIP_TABLE: dict | None = None
+
+
+def _ship_table() -> dict:
+    """便ごと・商品ごとの1個あたり国際送料(重さ按分、unit_shipping)。1回の実行で1度だけ計算する。失敗しても通知は止めない。"""
+    global _SHIP_TABLE
+    if _SHIP_TABLE is None:
+        try:
+            import unit_shipping
+            _SHIP_TABLE = unit_shipping.shipment_rates()
+        except Exception:   # noqa: BLE001
+            _SHIP_TABLE = {}
+    return _SHIP_TABLE
+
+
+def _shipping_usd(asin: str, order_id: str | None = None) -> float:
+    """この注文の1個の国際送料。古い便から売れるとみなし、この注文より前に売れた個数で便を決める。"""
+    import unit_shipping
+    with sqlite3.connect(of.DB_PATH) as conn:
+        sold = unit_shipping.sold_before(conn, asin, exclude_order=order_id)
+        return unit_shipping.shipping_for(conn, asin, _ship_table(), sold)
+
+
+def _breakdown_text(item: dict, unit_price: float, qty: int, order_id: str | None = None) -> str:
+    """「手取$4.79 仕入¥262 関税$0.20 送料$0.74 → 利益$2.85(送料後$2.11)」(数量分の合計)。
+    利益は送料前と送料後の両方(CEO 2026-12-14)。送料は便の国際送料を重さで按分した1個あたり(unit_shipping)。
+    手数料が取れないときは出さない。原価が無いときは手取りだけ。"""
+    asin = item.get('ASIN')
+    fees = fetch_fees(asin, unit_price) if asin else None
     if fees is None:
         return ''
-    cost_usd = cost * pr.JP_CONSUMPTION_TAX_FACTOR / pr.EXCHANGE_RATE
-    profit = (unit_price - fees - cost_usd * (1 + pr.IMPORT_DUTY_RATE)) * qty
-    return f' 利益${profit:.2f}'
+    net = (unit_price - fees) * qty
+    cost = _unit_cost_jpy(asin)
+    if not cost:
+        return f'手取${net:.2f} 仕入-(原価なし)'
+    cost_jpy = cost * pr.JP_CONSUMPTION_TAX_FACTOR * qty
+    duty = cost / pr.EXCHANGE_RATE * pr.duty_rate(asin) * qty   # 原産国別、税抜の仕入れ値にかける(CEO 2026-12-12)
+    try:
+        ship = _shipping_usd(asin, order_id) * qty
+    except Exception:   # noqa: BLE001
+        ship = None
+    profit = net - cost_jpy / pr.EXCHANGE_RATE - duty
+    ship_text = f' 送料${ship:.2f}' if ship is not None else ''
+    after = f'(送料後${profit - ship:.2f})' if ship is not None else ''
+    return f'手取${net:.2f} 仕入¥{cost_jpy:,.0f} 関税${duty:.2f}{ship_text} → 利益${profit:.2f}{after}'
 
 
-def _price_text(item: dict) -> str:
-    """確定価格は「$6.99」、保留中で価格が無いときは現在の出品価格×数量を「予定$6.99」と出し、利益を添える。"""
+def _price_text(item: dict) -> tuple[str, float | None]:
+    """(「 $6.99」か、保留中で価格が無いときは現在の出品価格×数量の「 予定$6.99」, 1個の価格)。"""
     qty = int(item.get('QuantityOrdered') or 1)
     price = _price(item)
     if price is not None:
-        return f' ${price:.2f}' + _profit_text(item, price / qty, qty)
+        return f' ${price:.2f}', price / qty
     unit = fetch_listing_price(item['SellerSKU']) if item.get('SellerSKU') else None
     if unit is None:
-        return ''
-    return f" 予定${unit * qty:.2f}" + _profit_text(item, unit, qty)
+        return '', None
+    return f" 予定${unit * qty:.2f}", unit
 
 
-def _names(items: list[dict], with_stock: bool = False) -> str:
+def _names(items: list[dict], with_stock: bool = False, order_id: str | None = None) -> str:
+    """売れた通知(with_stock)は商品ごとに「名前 価格 → 在庫」の行と、手取り・仕入れ・関税・送料・利益の行。
+    キャンセル等の通知は「名前 価格」だけを / でつなぐ。"""
     rows = None
     if with_stock:
         try:
@@ -178,10 +217,26 @@ def _names(items: list[dict], with_stock: bool = False) -> str:
     parts = []
     for item in items:
         qty = int(item.get('QuantityOrdered') or 1)
-        title = (item.get('Title') or item.get('ASIN') or '')[:TITLE_LENGTH]
+        row = (rows or {}).get(item.get('ASIN'))
+        title = _short_name(row['name']) if row and row.get('name') else (item.get('Title') or item.get('ASIN') or '')[:TITLE_LENGTH]
         text = f'{title} ×{qty}' if qty > 1 else title
-        parts.append(text + _price_text(item) + (stock_text(item, rows) if with_stock else ''))
-    return ' / '.join(parts)
+        price_text, unit = _price_text(item)
+        text += price_text
+        if with_stock:
+            text += stock_text(item, rows)
+            breakdown = _breakdown_text(item, unit, qty, order_id) if unit is not None else ''
+            if breakdown:
+                text += '\n' + breakdown
+        parts.append(text)
+    return ('\n' if with_stock else ' / ').join(parts)
+
+
+def _short_name(name: str) -> str:
+    try:
+        import daily_report
+        return daily_report.display_name(name)
+    except Exception:   # noqa: BLE001
+        return name
 
 
 def _jst(raw: str | None) -> str:
@@ -192,7 +247,7 @@ def _jst(raw: str | None) -> str:
 
 
 def format_new(order: dict, items: list[dict]) -> str:
-    return f"【売れた {_jst(order.get('PurchaseDate'))}】{_names(items, with_stock=True)}"
+    return f"【売れた {_jst(order.get('PurchaseDate'))}】{_names(items, with_stock=True, order_id=order.get('AmazonOrderId'))}"
 
 
 def format_change(order: dict, items: list[dict], now: datetime) -> str:

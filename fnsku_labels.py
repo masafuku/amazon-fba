@@ -70,6 +70,25 @@ def build_pdf(labels: list, path: str, cell: tuple = (52.5, 29.7), margin: tuple
             continue
         if label is None:
             continue
+        if label.get('warning'):
+            # ポリ袋の窒息警告ラベル(商品のラベルではなく、警告文を折り返して描く)
+            wpad = 2.0 * mm
+            c.setFillColorRGB(0, 0, 0)
+            c.setFont('Helvetica-Bold', 7)
+            c.drawString(x + wpad, y + cell_h - wpad - 2.4 * mm, 'WARNING')
+            c.setFont('Helvetica', 6.2)
+            words, lines, current = label['warning'].split(' '), [], ''
+            for word in words:
+                trial = (current + ' ' + word).strip()
+                if c.stringWidth(trial, 'Helvetica', 6.2) <= cell_w - 2 * wpad:
+                    current = trial
+                else:
+                    lines.append(current)
+                    current = word
+            lines.append(current)
+            for i, text in enumerate(lines):
+                c.drawString(x + wpad, y + cell_h - wpad - 2.4 * mm - 3.4 * mm - i * 2.5 * mm, text)
+            continue
         pad = 2.0 * mm
         inner_w = cell_w - 2 * pad
         # バーコード: Code 128(FNSKU)。細い棒の幅0.3mmで、約10桁なら約44mmに収まる。

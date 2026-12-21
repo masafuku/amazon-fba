@@ -77,26 +77,32 @@ _WAIT_MODE_BATCH_SIZE = 20
 # 手動の調査用なので、手を止めるのはバックグラウンド側(wait_for_tokens=True で動く daily_scan.py の
 # 検索ループ)。待つときは「必要数+予備」が貯まるまで待ち、予備を引いた残高を使える予算として返す
 # (以前はここに予備が無く、検索ループが残高を0近くまで使い切っていた。2026-11-11に確認)。
-TOKEN_RESERVE = 10
+# 2026-12-06 CEO: 予備を10→40に増やす。「予備を常に保証する必要はない」ので、待つ条件は
+# 「残高が予備以上」だけにした(以前は「必要数+予備」)。必要数を足すと、上限60では
+# 1回の必要数が20を超える呼び出し(競合取得の3商品=33など)が永遠にたまらず止まるため。
+# 使ったあとの残高は、予備から1回の必要数を引いた値まで下がることがある(手動の調査用に残すのは目安)。
+TOKEN_RESERVE = 40
 
 
 def _wait_for_budget(api_key: str, needed: int, current_budget: int, reserve: int = TOKEN_RESERVE) -> int:
-    """Block until at least `needed` live-call tokens are available on top of
-    `reserve`, polling the real balance (check_token_balance costs nothing)
-    and sleeping between checks. Returns the spendable budget (fresh real
-    balance minus the reserve) once satisfied. Only call this when the caller
-    has opted into wait_for_tokens=True - it can block for a long time on a
-    slow-refill plan."""
+    """Block until the real balance reaches `reserve` (a start threshold, not a
+    floor: the call that follows may spend `needed` and leave less than
+    `reserve`). Polls the real balance (check_token_balance costs nothing) and
+    sleeps between checks. Returns the real balance once satisfied. Only call
+    this when the caller has opted into wait_for_tokens=True - it can block for
+    a long time on a slow-refill plan. `needed` is kept for call-site clarity
+    and is not part of the wait condition.
+    """
     budget = current_budget
-    if budget >= needed:
+    if budget >= max(reserve, needed):
         return budget
     while True:
         status = get_token_status(api_key)
-        budget = (status["tokens_left"] or 0) - reserve
-        if budget >= needed:
+        budget = status["tokens_left"] or 0
+        if budget >= reserve:
             return budget
         refill_rate = status["refill_rate_per_minute"] or 1
-        shortfall = needed - budget
+        shortfall = reserve - budget
         wait_seconds = min(60, max(5, math.ceil(shortfall * 60 / refill_rate)))
         time.sleep(wait_seconds)
 
@@ -552,6 +558,7 @@ def find_arbitrage_candidates(
     usd_to_jpy: Optional[float] = None,
     force_refresh: bool = False,
     wait_for_tokens: bool = False,
+    exclude_asins: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """End-to-end search: find products by keyword (plus rank/review-count
     band, and an optional category) on the sell-side marketplace (default
@@ -610,9 +617,17 @@ def find_arbitrage_candidates(
             of minutes on a 1 token/min plan) - fine for an unattended script
             like daily_scan.py, but usually leave this False in an
             interactive chat session.
+        exclude_asins: ASINs to skip (e.g. ones already evaluated recently).
+            Product Finder returns the same top results for the same keyword
+            every time, so without this a daily keyword re-evaluates the same
+            ~30 products forever. When given, the Finder page is widened to
+            100 (costs about the same as 50) and the first max_candidates
+            ASINs NOT in this list are evaluated.
     """
     api_key = _require_api_key()
     rate = usd_to_jpy if usd_to_jpy is not None else settings.usd_to_jpy
+    excluded = set(exclude_asins or [])
+    finder_per_page = max(max_candidates, 100) if excluded else max_candidates
 
     # Free balance check, used only for the per-candidate budget gate below
     # and an informational note - a cache-warm run can still fully succeed
@@ -644,14 +659,14 @@ def find_arbitrage_candidates(
         # exactly what estimate_finder_cost/estimate_product_request_cost
         # predict), and in wait mode correctness matters more than avoiding
         # one extra free check_token_balance call.
-        budget = _wait_for_budget(api_key, estimate_finder_cost(max_candidates), 0)
+        budget = _wait_for_budget(api_key, estimate_finder_cost(finder_per_page), 0)
 
     try:
         finder, finder_cache_info = cached_find_products(
             api_key, domain=sell_domain, keyword=keyword, category_id=category_id,
             sales_rank_min=sales_rank_min, sales_rank_max=sales_rank_max,
             review_count_max=review_count_max, review_count_min=None,
-            per_page=max_candidates, price_min=price_min, price_max=price_max,
+            per_page=finder_per_page, price_min=price_min, price_max=price_max,
             require_amazon_out_of_stock=require_amazon_out_of_stock,
             monthly_sold_peak_min=monthly_sold_peak_min, product_type=["0"],
             force_refresh=force_refresh,
@@ -659,11 +674,15 @@ def find_arbitrage_candidates(
     except KeepaError as exc:
         return {"candidates": [], "evaluated": 0, "error": f"Product Finder call failed: {exc}", "note": budget_note}
     if not finder_cache_info["hit"]:
-        budget -= estimate_finder_cost(max_candidates)
+        budget -= estimate_finder_cost(finder_per_page)
 
-    asins = finder["asins"][:max_candidates]
+    found = finder["asins"]
+    asins = [a for a in found if a not in excluded][:max_candidates]
+    excluded_count = sum(1 for a in found if a in excluded)
     if not asins:
-        return {"candidates": [], "evaluated": 0, "note": "Product Finder returned no ASINs for these filters."}
+        note = ("Product Finder returned no ASINs for these filters." if not found else
+                f"All {len(found)} Product Finder ASINs were already evaluated recently (exclude_asins).")
+        return {"candidates": [], "evaluated": 0, "excluded": excluded_count, "note": note}
 
     try:
         sell_products, sell_cache_meta, budget = _fetch_sell_products(
@@ -686,6 +705,7 @@ def find_arbitrage_candidates(
         "matched": len(results),
         "skipped": skipped,
         "stopped_early_for_tokens": stopped_early,
+        "excluded": excluded_count,
         "note": budget_note,
     }
 
@@ -878,6 +898,7 @@ def expand_from_seller(
     usd_to_jpy: Optional[float] = None,
     force_refresh: bool = False,
     wait_for_tokens: bool = False,
+    exclude_asins: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Seller-mining: given a seller id (see find_seller_for_candidate), pull
     their storefront ASIN list (1 token, up to 100,000 ASINs on file - Keepa
@@ -897,6 +918,11 @@ def expand_from_seller(
     seller lists gets evaluated, up to max_candidates (Keepa's asinList is
     "sorted by freshest first", so the first max_candidates are their most
     recently-verified listings).
+
+    exclude_asins: ASINs evaluated recently (daily_scan passes the last 30
+    days). They're dropped from the storefront list *before* taking
+    max_candidates, so re-mining a seller walks deeper into their catalog
+    instead of re-evaluating the same freshest-first top N every time.
     """
     api_key = _require_api_key()
     rate = usd_to_jpy if usd_to_jpy is not None else settings.usd_to_jpy
@@ -937,12 +963,18 @@ def expand_from_seller(
     if not seller_info:
         return {"candidates": [], "evaluated": 0, "error": f"No seller found for id {seller_id!r} in domain {domain}.", "note": budget_note}
 
-    asins = (seller_info.get("asinList") or [])[:max_candidates]
+    storefront = seller_info.get("asinList") or []
+    excluded = set(exclude_asins or [])
+    fresh = [a for a in storefront if a not in excluded]
+    excluded_count = len(storefront) - len(fresh)
+    asins = fresh[:max_candidates]
     if not asins:
         return {
             "candidates": [], "evaluated": 0,
             "seller_id": seller_id, "seller_name": seller_info.get("sellerName"),
-            "note": "Seller has no storefront ASINs on file.",
+            "excluded": excluded_count,
+            "note": ("All storefront ASINs were already evaluated recently." if storefront
+                     else "Seller has no storefront ASINs on file."),
         }
 
     try:
@@ -969,6 +1001,7 @@ def expand_from_seller(
         "skipped": skipped,
         "stopped_early_for_tokens": stopped_early,
         "note": budget_note,
+        "excluded": excluded_count,
     }
 
 
