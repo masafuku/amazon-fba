@@ -3100,6 +3100,18 @@ def replace_sp_fba_inventory(items: list) -> int:
     """items: [{asin, sku, fnsku, fulfillableQuantity, inboundReceivingQuantity}, ...]. 毎回スナップショット全洗い替え。"""
     init_ops_tables()
     now = datetime.now(timezone.utc).isoformat()
+    # 表はASIN単位なので、同じASINに複数のSKUがあれば数を足す(パタップ ブルーは2SKU。上書きすると片方が消える)
+    merged: dict = {}
+    for i in items:
+        cur = merged.get(i.get('asin'))
+        if cur is None:
+            merged[i.get('asin')] = {'inboundReceivingQuantity': 0, **i}
+        else:
+            cur['fulfillableQuantity'] = (cur.get('fulfillableQuantity') or 0) + (i.get('fulfillableQuantity') or 0)
+            cur['inboundReceivingQuantity'] = (cur.get('inboundReceivingQuantity') or 0) + (i.get('inboundReceivingQuantity') or 0)
+            if (i.get('fulfillableQuantity') or 0) > 0:
+                cur['sku'], cur['fnsku'] = i.get('sku'), i.get('fnsku')
+    items = list(merged.values())
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute('DELETE FROM sp_fba_inventory')
         conn.executemany(

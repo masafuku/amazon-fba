@@ -22,10 +22,14 @@ import ops_finance as of
 
 # 見張る商品(出品なしで寝かせている在庫)。売り切ったら外す
 WATCH = {
-    'B0C7ZDBZDD': 'ウカンムリ ウォータリークリア',
+    'B0C7ZDBZDD': 'ウカンムリ ウォータリークリア',   # 12/23 再出品→削除(他社$11の在庫が売れて値が戻るまで待つ)
     'B0C7Z94VS4': 'ウカンムリ ダークフォグ',
+    'B0076FJ7SS': 'かどまるPRO',                     # 12/23 CEO「年内に売る、売り時が来たら教えて」。12/26から検討
 }
 TARGET_MARGIN = 1.00   # 目標価格 = 損益分岐点 + $1(CEO 2026-12-21)
+TARGET_PRICE = {       # 商品ごとに決めた目標価格(損益分岐点+$1より優先)
+    'B0C7Z94VS4': 11.00,   # ダークフォグ: カート$11以上で売れるときに知らせる(CEO 2026-12-23)
+}
 SELL_DAYS = 2
 SOON_DAYS = 7
 LEVELS = ['待ち', 'もうすぐ', '売り時', '今']
@@ -64,7 +68,7 @@ def summary_lines(conn: sqlite3.Connection, stock: dict | None = None) -> list:
         if not be or not rows:
             lines.append(f'・{name}: 判定できません（{"損益分岐点" if not be else "他社の在庫"}が無い）')
             continue
-        target = round(be[0] + TARGET_MARGIN, 2)
+        target = TARGET_PRICE.get(asin) or round(be[0] + TARGET_MARGIN, 2)
         today = judge(json.loads(rows[0][2]), rows[0][1], target)
         prev = judge(json.loads(rows[1][2]), rows[1][1], target) if len(rows) > 1 else None
         word = LEVELS[today['level']]

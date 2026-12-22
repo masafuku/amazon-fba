@@ -172,17 +172,18 @@ def list_financial_events_by_order(order_id: str) -> Dict[str, Any]:
 def get_inventory_summaries(next_token: Optional[str] = None, seller_skus: Optional[list] = None) -> Dict[str, Any]:
     """FBA Inventory API: getInventorySummaries - current fulfillable quantity per ASIN.
     seller_skus を渡すと、そのSKUだけに絞る(最大50件)。"""
+    # 次のページは小文字の nextToken(大文字の NextToken は無視されて1ページ目が返る)。details は毎ページ付ける。
+    # 次ページのトークンは応答の pagination.nextToken にある(2026-12-23: 50件目までしか取れていなかった)
+    params = {
+        "granularityType": "Marketplace",
+        "granularityId": settings.marketplace_id,
+        "marketplaceIds": settings.marketplace_id,
+        "details": "true",
+    }
     if next_token:
-        params = {"NextToken": next_token, "granularityType": "Marketplace", "granularityId": settings.marketplace_id, "marketplaceIds": settings.marketplace_id}
-    else:
-        params = {
-            "granularityType": "Marketplace",
-            "granularityId": settings.marketplace_id,
-            "marketplaceIds": settings.marketplace_id,
-            "details": "true",
-        }
-        if seller_skus:
-            params["sellerSkus"] = ",".join(seller_skus)
+        params["nextToken"] = next_token
+    elif seller_skus:
+        params["sellerSkus"] = ",".join(seller_skus)
     return _request("/fba/inventory/v1/summaries", params)
 
 
