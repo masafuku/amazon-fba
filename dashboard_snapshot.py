@@ -833,6 +833,42 @@ def shipments_pre(ships: list, targets: dict) -> list:
     return out
 
 
+# アカウント健全性(AHR)の回復の目安(CEO 2026-12-23「200件でプラス」をページに出す)。
+# 出品者フォーラムのAmazon担当者の説明: 直近180日の出荷済み注文200件ごとに+4点(公式の裏付けなし、個数でなく注文件数)。
+AHR_ORDERS_PER_STEP = 200
+AHR_POINTS_PER_STEP = 4
+AHR_TARGET = 200
+
+
+def account_rows(today: str) -> list:
+    """1行: 今のAHR・直近180日の出荷済み注文数・次の+4点までの残り・30日のペースと届く見込み日。"""
+    day = datetime.fromisoformat(today).date()
+    since180 = (day - timedelta(days=180)).isoformat()
+    since30 = (day - timedelta(days=30)).isoformat()
+    with sqlite3.connect(of.DB_PATH) as conn:
+        def count(since):
+            return conn.execute("SELECT COUNT(*) FROM sp_orders WHERE order_status = 'Shipped' AND purchase_date >= ?",
+                                (since,)).fetchone()[0]
+        n180, n30 = count(since180), count(since30)
+        pending = conn.execute("SELECT COUNT(*) FROM sp_orders WHERE order_status IN ('Pending', 'Unshipped') "
+                               "AND purchase_date >= ?", (since180,)).fetchone()[0]
+        try:
+            h = conn.execute('SELECT snapshot_on, ahr_score, ahr_status, account_status FROM account_health '
+                             'ORDER BY snapshot_on DESC LIMIT 1').fetchone()
+        except sqlite3.OperationalError:
+            h = None
+    goal = (n180 // AHR_ORDERS_PER_STEP + 1) * AHR_ORDERS_PER_STEP
+    left = goal - n180
+    pace = n30 / 30
+    eta = (day + timedelta(days=math.ceil(left / pace))).isoformat() if pace > 0 else None
+    ahr = h[1] if h else None
+    return [{'date': today, 'ahr': ahr, 'ahr_on': h[0] if h else None, 'ahr_status': h[2] if h else None,
+             'account_status': h[3] if h else None, 'target': AHR_TARGET, 'orders_180': n180,
+             'pending_orders': pending, 'step_orders': AHR_ORDERS_PER_STEP, 'step_points': AHR_POINTS_PER_STEP,
+             'next_goal': goal, 'left': left, 'orders_30': n30, 'eta': eta,
+             'ahr_at_goal': ahr + AHR_POINTS_PER_STEP if ahr is not None else None}]
+
+
 def write_csv(path: Path, rows: list):
     with open(path, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -844,7 +880,8 @@ def write_csv(path: Path, rows: list):
 # Safariでは添付ファイル(/_blob/...)が読めない(別ドメインのためログインが渡らない)ので、同じCSVを
 # ページと同じ置き場所(ストアの files/)にも置く。ページは添付ファイルが読めないときにこちらを使う(CEO 11/15)。
 # 1文書256KBまでなので、大きい表は行で分けて決まった数のファイルにする(余った分は空)。
-EMBED_PARTS = {'stock': 1, 'shipments': 1, 'ship_items': 1, 'plans': 1, 'price_trend': 2, 'ship_trend': 4, 'sales_trend': 1}
+EMBED_PARTS = {'stock': 1, 'shipments': 1, 'ship_items': 1, 'plans': 1, 'price_trend': 2, 'ship_trend': 4, 'sales_trend': 1,
+               'account': 1}
 EMBED_MAX = 200_000
 
 
@@ -896,6 +933,7 @@ def main():
     write_csv(out / 'stock.csv', stock)
     write_csv(out / 'shipments.csv', ships)
     write_csv(out / 'ship_items.csv', items)
+    write_csv(out / 'account.csv', account_rows(args.today))
     for name, rows in trend.items():
         write_csv(out / f'{name}.csv', rows)
     write_csv(out / 'shipments_pre.csv', shipments_pre(ships, targets))
