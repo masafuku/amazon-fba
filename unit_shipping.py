@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""商品ごとの1個あたり国際送料(ドル)。便の国際送料(TNKの請求額、請求前は見積り)を、その便の商品に
-「重さと容積重量の大きいほう × 個数」で按分する(CEO 2026-12-14: 通知の送料は重さで按分)。
+"""商品ごとの1個あたり国際送料(ドル)。便の国際送料(TNKの請求額、請求前は見積り)のうち、便ごとの固定費は
+個数で均等に割り、残りを「重さと容積重量の大きいほう × 個数」で按分する(CEO 2026-12-14・12-22)。
 売れた1個は古い便の在庫から売れるとみなし(紛失は除く)、その便の1個あたり送料を使う。
 こうすると、便を売り切ったときの送料の合計がその便の国際送料と一致する。まだ国際発送していない商品は送料モデルの見積り。
 
@@ -112,13 +112,19 @@ BOXED_ASINS = {
 }
 
 
+# 便ごとに重さと関係なくかかる固定費(CEO 2026-12-22): 発送代行¥1,500 + 国内送料約¥2,000 + 運賃の最初の0.5kg分約¥5,500。
+# 便の送料のうちこの分は個数で均等に割り、残りを重さで按分する(軽い小物の送料がほぼ0になるのを防ぐ)。便の合計は請求額のまま。
+SHIPMENT_FIXED_JPY = 9000
+
+
 def packed_volume_factor(asin: str) -> float:
     return 1.0 if asin in BOXED_ASINS else PACKED_VOLUME_FACTOR
 
 
 def shipment_rates(conn: sqlite3.Connection | None = None, ships: list | None = None, fetch: bool = True) -> dict:
     """{ASIN: [(便の確認番号, 売れる個数(送った数−紛失), 1個あたりの国際送料USD), ...]}(古い便から順)。
-    便の国際送料(実額か見積り)を、その便の商品に「重さ × 個数」で按分する。送料の分からない便は入れない。
+    便の国際送料(実額か見積り)のうち固定費(SHIPMENT_FIXED_JPY、便の送料が上限)は個数で均等に割り、
+    残りをその便の商品に「重さ × 個数」で按分する(CEO 2026-12-22)。送料の分からない便は入れない。
     使う重さは便の箱で決める(CEO 2026-12-15): 箱の料金が実重量で決まった便(実重量 ≥ 容積重量)は商品の実際の重さ、
     容積重量で決まった便は、商品ごとに実重量と「容積重量×0.7(箱入りは×1)」の大きいほう(CEO 2026-12-15)。
     箱の重さが分からない便は、商品ごとに大きいほう。"""
@@ -162,8 +168,11 @@ def shipment_rates(conn: sqlite3.Connection | None = None, ships: list | None = 
             fill = statistics.median(known) if known else 1.0
             b = {a: v or fill for a, v in b.items()}
             total = sum(b[a] * q for a, q in qty.items())
+            units = sum(qty.values())
+            fixed = min(SHIPMENT_FIXED_JPY / of.REPORTING_USD_JPY, cost)
             for a, q in qty.items():
-                rates[a].append((cid, max(q - lost[(cid, a)], 0), round(cost * b[a] / total, 4)))
+                per = fixed / units + (cost - fixed) * b[a] / total
+                rates[a].append((cid, max(q - lost[(cid, a)], 0), round(per, 4)))
         if cache != before:
             DIMS_CACHE.parent.mkdir(parents=True, exist_ok=True)
             DIMS_CACHE.write_text(json.dumps(cache, ensure_ascii=False))
