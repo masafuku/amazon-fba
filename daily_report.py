@@ -171,6 +171,39 @@ def _remaining(row: dict) -> int:
     return row['fba_available'] + row['fc_received_inbound']
 
 
+def _left(row: dict) -> int:
+    """Amazonにある数(販売可能・受領中・倉庫間の移動中)。発注の検討と「残り」の表示に使う。"""
+    return _remaining(row) + row.get('amazon_moving', 0)
+
+
+def add_amazon_moving(pipeline: list, inv: list | None) -> None:
+    """台帳の在庫(販売可能・受領中)に、Amazonの倉庫の間を移動中・出荷準備中の数を足し、在庫日数を計算し直す。
+    台帳はこれを数えず、移動中が多い商品に「発注の検討」が出ていた(2026-12-23: ルーズリーフ 販売可能1・移動中28)。
+    今の値が取れない日(inv=None)は何もしない。"""
+    if not inv:
+        return
+    moving: dict = {}
+    for x in inv:
+        moving[x['asin']] = moving.get(x['asin'], 0) + (x.get('moving') or 0)
+    for row in pipeline:
+        n = moving.get(row['asin'], 0)
+        if not n:
+            continue
+        row['amazon_moving'] = n
+        days = row.get('in_stock_days') or 0
+        daily = row.get('sold_30d', 0) / days if days else 0
+        if daily:
+            row['days_of_cover'] = round((row['days_of_cover'] or 0) + n / daily, 1)
+
+
+def _stock_text(row: dict) -> str:
+    """「残り◯個（納品中◯個・約◯日分）」。残り=今買える数、納品中=FBAの受領中・倉庫間の移動中(CEO 2026-12-23)。"""
+    inbound = row['fc_received_inbound'] + row.get('amazon_moving', 0)
+    notes = ([f'納品中{inbound}個'] if inbound else []) + (
+        [f"約{row['days_of_cover']:.0f}日分"] if row['days_of_cover'] is not None else [])
+    return f"残り{row['fba_available']}個" + (f"（{'・'.join(notes)}）" if notes else '')
+
+
 def _in_transit(row: dict) -> int:
     return row['at_home'] + row['planned'] + row['at_tnk'] + row['intl_transit']
 
@@ -192,10 +225,8 @@ def stock_change_lines(conn: sqlite3.Connection, since_iso: str, pipeline: list,
         fba_moving[x['asin']] = fba_moving.get(x['asin'], 0) + (x.get('inbound') or 0)
 
     def state(row: dict) -> str:
-        left = _remaining(row)
-        if left:
-            cover = f"（約{row['days_of_cover']:.0f}日分）" if row['days_of_cover'] else ''
-            return f'残り{left}個{cover}'
+        if _left(row):
+            return _stock_text(row)
         transit = _in_transit(row) + fba_moving.get(row['asin'], 0)
         return f'在庫は輸送中（{transit}個）' if transit else '在庫0（輸送中なし）'
 
@@ -243,7 +274,7 @@ def todo_lines(conn: sqlite3.Connection, pipeline: list, price_count: int, compa
     compact=True(LINE用)は、ASIN未紐付けを1行にまとめる。"""
     found = (extra or []) + [short_alert(a) for a in sl.alerts()]
     previous = set(json.loads(sl._get_state(conn, ALERTS_STATE_KEY) or '[]'))
-    reorder = [f"{display_name(r['name'])}: 残り{_remaining(r)}個（約{r['days_of_cover']:.0f}日分）→ 発注の検討"
+    reorder = [f"{display_name(r['name'])}: {_stock_text(r)}→ 発注の検討"
                for r in pipeline if r['days_of_cover'] is not None and r['days_of_cover'] < sl.REORDER_COVER_DAYS
                and not _on_order(r)   # 発注済みの商品は出さない(CEO 2026-11-11)
                and not any(m in (r['name'] or '') for m in MUTED_REORDER_NAMES)
@@ -366,6 +397,8 @@ def _fetch_fba_inventory() -> list | None:
                 reserved = d.get('reservedQuantity') or {}
                 out.append({'sku': x.get('sellerSku'), 'asin': x.get('asin'),
                             'fulfillable': d.get('fulfillableQuantity') or 0,
+                            'moving': (reserved.get('pendingTransshipmentQuantity') or 0)
+                                      + (reserved.get('fcProcessingQuantity') or 0),
                             'inbound': (d.get('inboundShippedQuantity') or 0) + (d.get('inboundReceivingQuantity') or 0)
                                        + (reserved.get('pendingTransshipmentQuantity') or 0)})
             token = (data.get('pagination') or {}).get('nextToken')
@@ -499,6 +532,7 @@ def build_report(since_iso: str | None, evening: bool = False, now: datetime | N
     with sqlite3.connect(of.DB_PATH) as conn:
         sold = sales(conn, since_iso, until_iso)
         inv = _fetch_fba_inventory()
+        add_amazon_moving(pipeline, inv)
         changes = stock_change_lines(conn, since_iso, pipeline, sold, inv)
         prices, price_count = price_lines(conn, names) if not (evening or line_mode) else ([], 0)
         todo, alerts_now = todo_lines(conn, pipeline, price_count, compact=line_mode,

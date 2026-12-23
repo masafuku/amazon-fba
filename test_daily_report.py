@@ -94,6 +94,31 @@ class TestDailyReport(unittest.TestCase):
             lines, _ = dr.todo_lines(self.conn, [dict(row, asin='B0CBDLCCT5')], 0)
             self.assertEqual(lines, [])
 
+    def test_reorder_counts_stock_moving_between_amazon_warehouses(self):
+        # 2026-12-23 ルーズリーフ: 販売可能1・倉庫間の移動中28、30日で10個(在庫あり12日)。台帳だけだと1.2日分
+        row = {'asin': 'A1', 'name': 'ルーズリーフ', 'fba_available': 1, 'fc_received_inbound': 0, 'days_of_cover': 1.2,
+               'sold_30d': 10, 'in_stock_days': 12, 'awaiting_supplier': 0, 'domestic_transit': 0, 'at_home': 0,
+               'planned': 0, 'at_tnk': 0, 'intl_transit': 0}
+        inv = [{'sku': 'S1', 'asin': 'A1', 'fulfillable': 1, 'inbound': 28, 'moving': 28}]
+        pipeline = [row]
+        dr.add_amazon_moving(pipeline, inv)
+        self.assertEqual(row['days_of_cover'], 34.8)
+        with mock.patch.object(sl, 'alerts', return_value=[]):
+            lines, _ = dr.todo_lines(self.conn, pipeline, 0)
+        self.assertEqual(lines, [])
+        # 移動中が少なければ、移動中を足した数で出す
+        row = dict(row, days_of_cover=1.2)
+        row.pop('amazon_moving', None)
+        dr.add_amazon_moving([row], [dict(inv[0], moving=5)])
+        with mock.patch.object(sl, 'alerts', return_value=[]):
+            lines, _ = dr.todo_lines(self.conn, [row], 0)
+        self.assertIn('ルーズリーフ: 残り1個（納品中5個・約7日分）→ 発注の検討', '\n'.join(lines))
+        # 今の値が取れない日は台帳のまま
+        row = dict(row, days_of_cover=1.2)
+        row.pop('amazon_moving', None)
+        dr.add_amazon_moving([row], None)
+        self.assertEqual(row['days_of_cover'], 1.2)
+
     def test_evening_without_news_is_not_sent(self):
         with mock.patch.object(sl, 'alerts', return_value=[]):
             text, _ = dr.build_report('2026-11-11T00:00:00+00:00', evening=True, now=NOW)
