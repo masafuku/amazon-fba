@@ -785,6 +785,7 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
         p['offers_fba'] = max((m.get('offers_fba') or 0 for m in oc), default=None)
         at_fba = p['sellable'] + p['transship'] + p['receiving']
         p['days_left'] = round(at_fba / (p['sold_30d'] / 30)) if p['sold_30d'] and at_fba else None
+    filler = filler_fields(prod, sent_by_asin)
     stock_out = []
     for p in sorted(prod.values(), key=lambda p: (p['sent'] == 0 and p['incoming'] == 0, p['sent'] == 0, p['order'])):
         stock_out.append(dict(product=p['product'], bought=p['bought'], sent=p['sent'], sold=p['sold'], sold_pending=p['sold_pending'],
@@ -805,7 +806,8 @@ def build(meta: dict, fees: Fees, today: str, targets: dict) -> tuple[list, list
                               share='' if p['share'] is None else p['share'],
                               offers='' if p['offers'] is None else p['offers'],
                               offers_fba='' if p['offers_fba'] is None else p['offers_fba'],
-                              days_left='' if p['days_left'] is None else p['days_left']))
+                              days_left='' if p['days_left'] is None else p['days_left'],
+                              **filler.get(p['product'], FILLER_EMPTY)))
     ctx = dict(today=today, item_rows=item_rows, ship_rows=ship_rows, shipments_out=shipments_out, alloc=alloc,
                targets=targets, events=events, snapshots=snapshots, bb=bb, price_of=price_of, capped=capped,
                base_price=base_price, fees=fees, sold_items=sold_items, intl_est=intl_est)
@@ -838,6 +840,56 @@ def shipments_pre(ships: list, targets: dict) -> list:
 AHR_ORDERS_PER_STEP = 200
 AHR_POINTS_PER_STEP = 4
 AHR_TARGET = 200
+
+# ---------- 次の便の詰め物候補(CEO 2026-12-24) ----------
+# 箱の送料は実重量と容積重量の大きいほうで決まる。容積で決まる箱には重い商品、重さで決まる箱には軽くてかさばる商品を
+# 足せば送料がほとんど増えない。そのために商品ごとの 重さ・容積重量(梱包の圧縮込み)・重さ÷体積・ROI・在庫の日数を出す。
+# 追加で仕入れない商品(名前の一部で判定)。おもちゃ分類は daily_report.TOY_CATEGORY_ASINS(ASIN)で判定する
+NO_RESTOCK_NAMES = (
+    ('ルーズ', '補充しない'),          # CEO 2026-12-23 損益分岐が相場より上
+    ('ウカンムリ', '追加仕入れなし'),   # CEO 2026-12-12
+    ('かどまる', '売らない'),           # サンスターの偽造品の申し立て(11/17)
+)
+FILLER_EMPTY = dict(weight_g='', vol_g='', wv_ratio='', dims_src='', roi='', cover_days='', restock='')
+
+
+def restock_block(name: str, asins) -> str:
+    """追加で仕入れない理由(仕入れられるなら '')。"""
+    from daily_report import TOY_CATEGORY_ASINS
+    if any(a in TOY_CATEGORY_ASINS for a in asins):
+        return 'おもちゃ分類'
+    return next((why for key, why in NO_RESTOCK_NAMES if key in (name or '')), '')
+
+
+def filler_fields(prod: dict, sent_by_asin: dict) -> dict:
+    """商品名 -> 詰め物候補の列。重さ・寸法は実測(measured_note)→仕入れ候補の記録→Amazonのカタログの順
+    (unit_shipping.item_kg と同じ。カタログはキャッシュだけを使い、ここではAPIを呼ばない)。"""
+    import unit_shipping
+    cache = unit_shipping._load_cache()
+    measured = of._load_measured_dims([a for p in prod.values() for a in p['asins']])
+    out = {}
+    with sqlite3.connect(of.DB_PATH) as conn:
+        for p in prod.values():
+            asins = sorted(p['asins'], key=lambda a: -sent_by_asin.get(a, 0))
+            row = dict(FILLER_EMPTY, restock=restock_block(p['product'], asins))
+            if p.get('unit_profit') is not None and p.get('cost_jpy'):
+                row['roi'] = round(p['unit_profit'] / (p['cost_jpy'] * COST_TAX / USD_JPY), 3)
+            stock = p['sellable'] + p['transship'] + p['receiving'] + p['home'] + p['incoming']
+            if p['sold_30d']:
+                row['cover_days'] = round(stock / (p['sold_30d'] / 30))
+            for a in asins:
+                w, v = unit_shipping.item_kg(conn, a, cache, fetch=False)
+                if not w or v is None:
+                    continue
+                vp = v * unit_shipping.packed_volume_factor(a)
+                cand = conn.execute('SELECT 1 FROM agent_candidates WHERE asin = ? AND data_json IS NOT NULL LIMIT 1',
+                                    (a,)).fetchone()
+                row.update(weight_g=round(w * 1000, 1), vol_g=round(vp * 1000, 1), wv_ratio=round(w / vp, 3),
+                           dims_src='実測' if a in measured else '登録値' if cand else 'カタログ')
+                break
+            out[p['product']] = row
+    return out
+
 
 
 def account_rows(today: str) -> list:
