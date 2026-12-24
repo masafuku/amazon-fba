@@ -278,7 +278,7 @@ def sync_inventory() -> None:
                 "fulfillableQuantity": details.get("fulfillableQuantity", 0),
                 "inboundReceivingQuantity": details.get("inboundReceivingQuantity", 0),
             })
-        next_token = payload.get("payload", {}).get("nextToken")
+        next_token = (payload.get("pagination") or {}).get("nextToken") or payload.get("payload", {}).get("nextToken")
         if not next_token:
             break
     of.replace_sp_fba_inventory(collected)

@@ -157,40 +157,85 @@ def fetched_today() -> bool:
         return stock_ledger._get_state(conn, FETCH_STATE_KEY) == _jst_today()
 
 
-def fetch() -> list:
+def _amazon_stock_asins() -> set:
+    """Amazonの倉庫にある在庫(販売可能・移動中・受領中・調査中)のASIN。台帳の在庫は販売可能と受領中しか数えず、
+    倉庫の間を移動中だけの商品が抜けていた(2026-12-23: 第4便のシール ポチャッコ29個など)。取れなければ空。"""
+    from sp_api import client as spc
+    asins, token = set(), None
+    try:
+        for _ in range(20):
+            data = spc.get_inventory_summaries(next_token=token)
+            for x in (data.get('payload') or {}).get('inventorySummaries') or []:
+                d = x.get('inventoryDetails') or {}
+                n = ((d.get('fulfillableQuantity') or 0) + (d.get('inboundReceivingQuantity') or 0)
+                     + ((d.get('reservedQuantity') or {}).get('totalReservedQuantity') or 0)
+                     + ((d.get('researchingQuantity') or {}).get('totalResearchingQuantity') or 0))
+                if n > 0 and x.get('asin'):
+                    asins.add(x['asin'])
+            token = (data.get('pagination') or {}).get('nextToken')
+            if not token:
+                break
+            time.sleep(0.6)
+    except Exception as exc:  # noqa: BLE001  台帳の在庫だけで続ける
+        print(f'Amazonの在庫が取れませんでした: {exc}')
+    return asins
+
+
+def fetch_targets() -> list:
+    """取得する商品: 台帳に在庫がある商品 + Amazonの倉庫に在庫がある商品 + 売り時を見張る商品(sell_timing.WATCH)。"""
+    import sell_timing
+    asins = {a for a, r in _stock_rows().items() if r['total'] > 0 and not a.startswith('(')}
+    asins |= _amazon_stock_asins()
+    asins |= set(sell_timing.WATCH)
+    return sorted(asins)
+
+
+def fetch() -> tuple[list, list]:
     """Keepaのトークンは検索ループ(scripts/run_all_day.sh)と共有なので、ループの中から1日1回呼ぶ(朝4時、
-    セラーマイニングの後)。ループの外から並行して呼ぶと、トークンを取り合って両方が遅くなる。"""
+    セラーマイニングの後)。ループの外から並行して呼ぶと、トークンを取り合って両方が遅くなる。
+    1商品ずつ取り、失敗した商品は飛ばして続ける(12/22: Keepaの応答待ちのタイムアウト1回で全体が止まり、その日の分が0件)。
+    今日すでに取れた商品は取り直さない。全部取れた日だけ「取得済み」にするので、失敗した分は次のサイクルでやり直す。
+    戻り値: (取れた商品, 失敗した商品)"""
     from keepa_mcp import keepa_client as k
     from keepa_mcp.config import settings as keepa_settings
     from keepa_mcp.server import TOKEN_RESERVE
     from sp_api.config import settings as sp_settings
 
     of.init_ops_tables()
-    asins = sorted(a for a, r in _stock_rows().items() if r['total'] > 0 and not a.startswith('('))
     today = datetime.now(timezone.utc).date().isoformat()
-    done = []
+    with sqlite3.connect(of.DB_PATH, timeout=60) as conn:
+        have = {a for (a,) in conn.execute('SELECT asin FROM competitor_layers WHERE fetched_on = ?', (today,))}
+    asins = [a for a in fetch_targets() if a not in have]
+    done, failed = [], []
     for i in range(0, len(asins), FETCH_BATCH_SIZE):
         batch = asins[i:i + FETCH_BATCH_SIZE]
         # 検索ループと同じく、残高が予備(TOKEN_RESERVE)以上になるまで待ってから取る(必要数は足さない)
-        while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < TOKEN_RESERVE:
-            time.sleep(60)
-        # history=1・stats=365 はトークンが増えない(12/22 確認: 1商品8トークンで従来と同じ)。カート価格の長い目での見方に使う
-        for p in k.get_products(keepa_settings.keepa_api_key, 'US', asins=batch, stats_days=365, history=True,
-                                offers_limit=20, include_stock=True):
+        try:
+            while k.get_token_status(keepa_settings.keepa_api_key)['tokens_left'] < TOKEN_RESERVE:
+                time.sleep(60)
+            # history=1・stats=365 はトークンが増えない(12/22 確認: 1商品8トークンで従来と同じ)。カート価格の長い目での見方に使う
+            products = k.get_products(keepa_settings.keepa_api_key, 'US', asins=batch, stats_days=365, history=True,
+                                      offers_limit=20, include_stock=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f'取得失敗 {batch}: {exc}')
+            failed += batch
+            continue
+        for p in products:
             try:
                 trend = buybox_trend.analyze(p)
             except Exception:  # noqa: BLE001
                 trend = None
-            with sqlite3.connect(of.DB_PATH) as conn:
+            with sqlite3.connect(of.DB_PATH, timeout=60) as conn:
                 conn.execute('INSERT OR REPLACE INTO competitor_layers (fetched_on, asin, monthly_sold, layers_json) VALUES (?, ?, ?, ?)',
                              (today, p['asin'], p.get('monthlySold'), json.dumps(_offer_layers(p, sp_settings.seller_id))))
                 if trend:
                     conn.execute('INSERT OR REPLACE INTO buybox_trend (fetched_on, asin, data_json) VALUES (?, ?, ?)',
                                  (today, p['asin'], json.dumps(trend)))
             done.append(p['asin'])
-    with sqlite3.connect(of.DB_PATH) as conn:
-        stock_ledger._set_state(conn, FETCH_STATE_KEY, _jst_today())
-    return done
+    if not failed:
+        with sqlite3.connect(of.DB_PATH, timeout=60) as conn:
+            stock_ledger._set_state(conn, FETCH_STATE_KEY, _jst_today())
+    return done, failed
 
 
 def propose(fee_fn=None) -> list:
@@ -272,7 +317,11 @@ def main() -> None:
     if args.cmd == "fetch":
         if args.once_per_day and fetched_today():
             raise SystemExit(ALREADY_FETCHED_EXIT)
-        print(f"競合の価格帯を取得: {fetch()}")
+        done, failed = fetch()
+        print(f"競合の価格帯を取得: {done}")
+        if failed:
+            print(f"取れなかった商品(次のサイクルでやり直す): {failed}")
+            raise SystemExit(1)
         return
     if args.cmd == "propose":
         propose()

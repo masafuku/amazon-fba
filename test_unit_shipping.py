@@ -20,7 +20,8 @@ class TestUnitShipping(unittest.TestCase):
         p1 = mock.patch.object(ops_finance, 'DB_PATH', Path(self.tmp.name) / 't.sqlite3')
         p2 = mock.patch.object(us, 'DIMS_CACHE', Path(self.tmp.name) / 'dims.json')
         p3 = mock.patch.object(us, '_catalog_dims', side_effect=AssertionError('APIは呼ばない'))
-        for p in (p1, p2, p3):
+        p4 = mock.patch.object(us, 'SHIPMENT_FIXED_JPY', 0)   # 重さの按分だけを見るテスト。固定費は下で別に見る
+        for p in (p1, p2, p3, p4):
             p.start()
             self.addCleanup(p.stop)
         ops_finance.init_ops_tables()
@@ -40,6 +41,14 @@ class TestUnitShipping(unittest.TestCase):
         self.assertEqual(rates['SEAL'], [('S1', 100, 0.0775), ('S2', 100, 0.1)])
         total_s1 = 100 * rates['SEAL'][0][2] + 10 * rates['SOAP'][0][2]
         self.assertAlmostEqual(total_s1, 31.0, places=2)
+
+    def test_fixed_part_is_split_evenly_and_the_rest_by_weight(self):
+        with mock.patch.object(us, 'SHIPMENT_FIXED_JPY', 11 * ops_finance.REPORTING_USD_JPY):   # 固定$11
+            rates = us.shipment_rates(self.conn, self.ships, fetch=False)
+        self.assertEqual(rates['SEAL'][0], ('S1', 100, 0.15))    # 11/110 + 20 × 0.01/4.0
+        self.assertEqual(rates['SOAP'][0], ('S1', 10, 1.6))      # 11/110 + 20 × 0.3/4.0
+        self.assertAlmostEqual(100 * 0.15 + 10 * 1.6, 31.0, places=2)
+        self.assertEqual(rates['SEAL'][1], ('S2', 100, 0.1))     # 固定費が便の送料より大きければ送料全部を均等に
 
     def test_sold_units_take_the_oldest_shipment_first(self):
         rates = us.shipment_rates(self.conn, self.ships, fetch=False)
